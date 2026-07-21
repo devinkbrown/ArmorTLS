@@ -30,6 +30,9 @@ pub const proto = struct {
     pub const sni = @import("proto/sni.zig");
     pub const tls_alpn = @import("proto/tls_alpn.zig");
     pub const tls_alert = @import("proto/tls_alert.zig");
+    pub const ed25519_pkcs8 = @import("proto/ed25519_pkcs8.zig");
+    pub const ec_pkcs = @import("proto/ec_pkcs.zig");
+    pub const rsa_pkcs = @import("proto/rsa_pkcs.zig");
 };
 
 test {
