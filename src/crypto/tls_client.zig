@@ -55,6 +55,17 @@ const Sha384 = hkdf_tls13.Sha384;
 /// Largest TLS 1.3 transcript-hash / traffic-secret length we handle (SHA-384).
 const max_hash_len = Sha384.hash_len;
 
+/// Fail-closed cap on how many handshake messages one post-handshake record may
+/// coalesce. RFC 8446 §5.1 permits several messages per record, and a real
+/// server does send a couple of NewSessionTickets back to back, but nothing
+/// legitimate approaches this bound. Each KeyUpdate costs six HKDF-Expand-Label
+/// derivations plus a sealed reply record, and each NewSessionTicket costs a
+/// PSK derivation and a ticket store; a KeyUpdate is five bytes on the wire, so
+/// an uncapped loop lets one maximal 2^14-byte record buy ~3.2k rotations and
+/// ~85 KiB of queued egress. Capping the count bounds the work a single record
+/// from a hostile server can purchase.
+const max_post_handshake_msgs_per_record: usize = 8;
+
 /// Opt-in handshake tracing (set by out-of-band tools like acme_runner).
 pub var debug_log: bool = false;
 
@@ -156,6 +167,12 @@ pub const Options = struct {
     /// missing or broken CRL never breaks an otherwise-valid handshake. Borrowed
     /// for the call; the client copies it.
     crl: ?[]const u8 = null,
+    /// When true AND `crl` is set, a missing clock, unparseable CRL, wrong-issuer
+    /// signature, or stale window fails the handshake closed (`BadCertificate`)
+    /// instead of being ignored. Default false keeps the historical fail-open
+    /// ACME/HTTPS posture (byte-identical when off). A listed serial still
+    /// always revokes, with or without this flag.
+    require_crl: bool = false,
     /// RFC 7250 raw public keys. When true, the ClientHello offers
     /// `server_certificate_type = [RawPublicKey, X509]`, permitting the server
     /// to reply with a bare `SubjectPublicKeyInfo` in place of an X.509 chain.
@@ -399,6 +416,9 @@ pub const Client = struct {
     /// leaf must present at least this many valid SCTs from distinct pinned logs
     /// or the handshake fails closed (see `Options.require_sct`).
     require_sct: u8 = 0,
+    /// When true, a configured CRL that cannot be authenticated and judged
+    /// current fails the handshake (see `Options.require_crl`).
+    require_crl: bool = false,
 
     state: State = .idle,
     /// Wall-clock time (Unix seconds) for certificate validity checks, or null to
@@ -462,10 +482,6 @@ pub const Client = struct {
     /// n/e here and re-point the key. (EC/Ed25519 keys are value types.)
     leaf_rsa_n: [rsa_verify.max_bytes]u8 = undefined,
     leaf_rsa_e: [16]u8 = undefined,
-    /// Owned copy of the server leaf certificate DER (X.509 path only).
-    /// Retained for post-handshake inspection (fingerprints / status UI).
-    /// Null on resumption (no Certificate message) and on RawPublicKey.
-    peer_leaf_der: ?[]u8 = null,
     last_alert: ?tls_alert.Alert = null,
 
     /// HelloRetryRequest state. `hrr_seen` guards against a second HRR (fatal per
@@ -579,6 +595,12 @@ pub const Client = struct {
     transcript: std.ArrayList(u8) = .empty,
     recv_buf: std.ArrayList(u8) = .empty,
     hs_plain: std.ArrayList(u8) = .empty,
+    /// Count of unencrypted change_cipher_spec records the peer has sent, over
+    /// the whole connection. Unbounded, this is a channel a hostile (or
+    /// MITM-substituted) server can use to stall an outbound handshake
+    /// indefinitely — which for the ACME client means a certificate renewal that
+    /// never completes. See `tls_record.max_change_cipher_spec_records`.
+    ccs_records_seen: usize = 0,
 
     // Traffic secrets are stored at the maximum hash length (SHA-384); only the
     // first `selected_suite.hashLen()` bytes are live for a given connection.
@@ -660,6 +682,7 @@ pub const Client = struct {
             .ct_logs = ct_logs_owned,
             .enforce_sct = options.enforce_sct,
             .require_sct = options.require_sct,
+            .require_crl = options.require_crl,
             .verify_time = options.now_unix_seconds,
             .offer_raw_public_key = options.offer_raw_public_key,
             .x25519_pair = try kx.X25519Kx.generateDeterministic(seed),
@@ -707,7 +730,6 @@ pub const Client = struct {
         if (self.ech_public_name) |p| self.allocator.free(p);
         if (self.ech_inner_hello) |h| self.allocator.free(h);
         if (self.ech_retry_configs) |r| self.allocator.free(r);
-        if (self.peer_leaf_der) |d| self.allocator.free(d);
         freeCtLogs(self.allocator, self.ct_logs);
         self.* = undefined;
     }
@@ -791,13 +813,6 @@ pub const Client = struct {
 
     pub fn handshakeDone(self: *const Client) bool {
         return self.state == .connected;
-    }
-
-    /// Server leaf certificate DER retained after a full X.509 handshake, or
-    /// null when no Certificate message was processed (PSK resumption) or the
-    /// peer used RawPublicKey. Borrowed; valid until `deinit`.
-    pub fn peerCertificateDer(self: *const Client) ?[]const u8 {
-        return self.peer_leaf_der;
     }
 
     /// True when this handshake offered Encrypted Client Hello (a usable
@@ -1117,11 +1132,15 @@ pub const Client = struct {
     /// post_handshake_auth, so even CertificateRequest is illegal here), or
     /// trailing partial bytes (this engine performs no cross-record
     /// post-handshake reassembly, so they would otherwise be silently lost) all
-    /// abort the connection.
+    /// abort the connection, as does a record coalescing more than
+    /// `max_post_handshake_msgs_per_record` messages (KeyUpdate/ticket flood).
     fn handlePostHandshake(self: *Client, fragment: []const u8) Error!void {
         if (fragment.len == 0) return error.BadHandshake;
         var off: usize = 0;
+        var seen: usize = 0;
         while (parseHandshakeMaybe(fragment, &off)) |msg| {
+            seen += 1;
+            if (seen > max_post_handshake_msgs_per_record) return error.BadHandshake;
             if (msg.typ == .key_update) {
                 if (msg.body.len != 1) return error.BadHandshake;
                 const request = msg.body[0];
@@ -1783,10 +1802,21 @@ pub const Client = struct {
 
     const ServerHelloStep = enum { need_more, proceed, retry };
 
+    /// Validate one middlebox-compatibility change_cipher_spec record before the
+    /// caller drops it. RFC 8446 §5 permits exactly the single byte 0x01 and
+    /// requires an abort on any other value; the per-connection count cap keeps
+    /// the "drop and continue" branches bounded so a peer cannot stall us here.
+    fn acceptCompatCcs(self: *Client, fragment: []const u8) Error!void {
+        if (!tls_record.isLegalCompatCcs(fragment)) return error.BadRecord;
+        self.ccs_records_seen += 1;
+        if (self.ccs_records_seen > tls_record.max_change_cipher_spec_records) return error.BadRecord;
+    }
+
     fn tryConsumeServerHello(self: *Client) Error!ServerHelloStep {
         while (true) {
-            const rec = completePlainRecord(self.recv_buf.items) orelse return .need_more;
+            const rec = try completePlainRecord(self.recv_buf.items) orelse return .need_more;
             if (rec.content_type == .change_cipher_spec) {
+                try self.acceptCompatCcs(rec.fragment);
                 consumePrefix(&self.recv_buf, rec.wire_len);
                 continue;
             }
@@ -1918,8 +1948,9 @@ pub const Client = struct {
             while (try self.tryProcessPlainHandshake()) {}
             if (self.state == .connected) return try self.writeClientFinishedRecord();
 
-            const rec = completePlainRecord(self.recv_buf.items) orelse return null;
+            const rec = try completePlainRecord(self.recv_buf.items) orelse return null;
             if (rec.content_type == .change_cipher_spec) {
+                try self.acceptCompatCcs(rec.fragment);
                 consumePrefix(&self.recv_buf, rec.wire_len);
                 continue;
             }
@@ -2255,6 +2286,10 @@ pub const Client = struct {
         if (!self.skip_cert_verify_for_test) {
             try verifyChainToTrustAnchors(chain, self.trust_anchors, self.effectiveVerifyName(), self.verify_time);
         }
+        {
+            const leaf = try x509.parse(chain[0]);
+            try enforceOcspMustStaplePolicy(leaf.must_staple, leaf_ocsp_staple);
+        }
         if (leaf_ocsp_staple) |staple| {
             const leaf = try x509.parse(chain[0]);
             const issuer_der = if (chain.len > 1) chain[1] else chain[0];
@@ -2265,7 +2300,7 @@ pub const Client = struct {
             const leaf = try x509.parse(chain[0]);
             const issuer_der = if (chain.len > 1) chain[1] else chain[0];
             const issuer_parts = try extractCertParts(issuer_der);
-            try checkCrlRevocation(crl_der, issuer_parts.spki_der, leaf.serial_der, self.verify_time);
+            try checkCrlRevocation(crl_der, issuer_parts.spki_der, leaf.serial_der, self.verify_time, self.require_crl);
         }
         // Opt-in SCT (Certificate Transparency) verification, pooling SCTs from
         // ALL THREE RFC 6962 §3 sources — the embedded X.509 extension (precert
@@ -2279,12 +2314,6 @@ pub const Client = struct {
         try verifyScts(chain, leaf_tls_ext_scts, leaf_ocsp_staple, self.ct_logs, self.enforce_sct, self.require_sct);
         self.leaf_key = try parsePublicKeyFromSpki((try extractCertParts(chain[0])).spki_der);
         try self.ownLeafRsaKey();
-
-        // Retain leaf DER for post-handshake fingerprint / status display.
-        // Chain slices alias handshake plaintext and will not outlive this
-        // message, so copy now.
-        if (self.peer_leaf_der) |old| self.allocator.free(old);
-        self.peer_leaf_der = try self.allocator.dupe(u8, chain[0]);
 
         // RFC 9345: if the server delegated to a credential, verify it now (while
         // the leaf key and DC bytes are still live) and arm the DC key for
@@ -2769,12 +2798,25 @@ fn writePlainRecord(allocator: Allocator, typ: tls_record.ContentType, fragment:
     return out;
 }
 
-fn completePlainRecord(buf: []const u8) ?PlainRecord {
+/// Frame one complete plaintext record out of `buf`.
+///
+/// Returns null ONLY when more bytes are genuinely needed. A structurally
+/// invalid header is an error, never a null — conflating "invalid" with
+/// "incomplete" leaves the offending bytes in `recv_buf` forever, so a hostile
+/// (or MITM-substituted) server streaming records with an unknown outer content
+/// type grows that buffer without bound while the handshake neither advances nor
+/// fails. For the ACME client that is a renewal that never completes.
+///
+///   * RFC 8446 §5: an unexpected record type MUST terminate the connection.
+///   * RFC 8446 §5.2: TLSCiphertext.length MUST NOT exceed 2^14+256; the wire
+///     field is a u16, so the cap has to be applied explicitly.
+fn completePlainRecord(buf: []const u8) Error!?PlainRecord {
     if (buf.len < tls_record.record_header_len) return null;
+    const typ = tls_record.ContentType.fromWire(buf[0]) orelse return error.BadRecord;
     const len = std.mem.readInt(u16, buf[3..5], .big);
+    if (len > tls_record.max_ciphertext_len) return error.BadRecord;
     const total = tls_record.record_header_len + @as(usize, len);
     if (buf.len < total) return null;
-    const typ = tls_record.ContentType.fromWire(buf[0]) orelse return null;
     return .{ .content_type = typ, .fragment = buf[5..total], .wire_len = total };
 }
 
@@ -2926,11 +2968,29 @@ fn parseTicketEarlyDataLimit(extensions: []const u8) Error!u32 {
 /// an outbound HTTPS/ACME client: soft-fail revocation, hard-fail forgery (the
 /// chain verifier already enforced the latter; a CRL can only ever authenticate a
 /// *revocation*, never clear a bad chain).
-fn checkCrlRevocation(crl_der: []const u8, issuer_spki_der: []const u8, leaf_serial_der: []const u8, now_unix: ?i64) Error!void {
-    const now = now_unix orelse return; // no trustworthy clock → can't judge currency
-    const parsed = crl.parse(crl_der) catch return; // fail-open: unparseable CRL
-    crl.verifyParsedCrlSignature(parsed, issuer_spki_der) catch return; // fail-open: not authentic for this issuer
-    if (!crl.crlIsCurrent(parsed, now)) return; // fail-open: stale or not-yet-valid
+fn checkCrlRevocation(
+    crl_der: []const u8,
+    issuer_spki_der: []const u8,
+    leaf_serial_der: []const u8,
+    now_unix: ?i64,
+    require: bool,
+) Error!void {
+    const now = now_unix orelse {
+        if (require) return error.BadCertificate;
+        return;
+    };
+    const parsed = crl.parse(crl_der) catch {
+        if (require) return error.BadCertificate;
+        return;
+    };
+    crl.verifyParsedCrlSignature(parsed, issuer_spki_der) catch {
+        if (require) return error.BadCertificate;
+        return;
+    };
+    if (!crl.crlIsCurrent(parsed, now)) {
+        if (require) return error.BadCertificate;
+        return;
+    }
     if (crl.isSerialRevoked(parsed, leaf_serial_der)) return error.CertificateRevoked;
 }
 
@@ -2944,15 +3004,23 @@ fn parseCertificateStatusOcsp(data: []const u8) Error![]const u8 {
 
 /// Authenticate a stapled OCSP response and enforce the leaf's serial status.
 ///
-/// Absence is handled by the caller. A signed `good`, signed `unknown`, or a
-/// signed response with no matching SingleResponse soft-passes; a matching
-/// `revoked` SingleResponse fails closed.
+/// Absence is handled by the caller. A present staple is an authenticated
+/// statement about *this* leaf: a matching `revoked` fails closed, a matching
+/// `unknown` or a response for another serial is `BadCertificate` (staple
+/// confusion), and a matching `good` is accepted. When `now_unix` is set the
+/// staple must also be current (`thisUpdate ≤ now < nextUpdate`, same window
+/// as `ocsp.isStapleServable`) — a stale authentic `good` is not a live status.
 ///
-/// `now_unix` (the client's validity clock) enables delegated-responder
+/// `now_unix` (the client's validity clock) also enables delegated-responder
 /// authorization (RFC 6960 §4.2.2.2 — most public CAs), which needs a clock to
 /// check the responder cert's validity window. Without a clock we fall back to
 /// direct-issuer signing only (fail-closed: a delegated staple is rejected rather
 /// than trusted with an unverifiable responder-cert lifetime).
+/// RFC 7633: when the leaf advertises OCSP must-staple, a missing staple is fatal.
+fn enforceOcspMustStaplePolicy(must_staple: bool, staple: ?[]const u8) Error!void {
+    if (must_staple and staple == null) return error.BadCertificate;
+}
+
 fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, leaf_serial: []const u8, now_unix: ?i64) Error!void {
     const parsed = try ocsp.parse(staple_der);
     const authenticated = if (now_unix) |now|
@@ -2961,13 +3029,21 @@ fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, 
         ocsp.verifyResponseSignature(parsed, issuer_spki_der);
     if (!authenticated) return error.BadCertificate;
     try enforceOcspStatusForSerial(parsed, leaf_serial);
+    if (now_unix) |now| {
+        // Status is `good` for this serial; still reject a stale/not-yet-valid
+        // window. `isStapleServable` re-authenticates — a false here is the
+        // freshness gate, not a second policy.
+        if (!ocsp.isStapleServable(staple_der, issuer_spki_der, leaf_serial, now, 60))
+            return error.BadCertificate;
+    }
 }
 
 fn enforceOcspStatusForSerial(parsed: anytype, leaf_serial: []const u8) Error!void {
-    const status = ocsp.statusForSerial(parsed, leaf_serial) orelse return;
+    const status = ocsp.statusForSerial(parsed, leaf_serial) orelse return error.BadCertificate;
     switch (status) {
         .revoked => return error.CertificateRevoked,
-        .good, .unknown => return,
+        .unknown => return error.BadCertificate,
+        .good => return,
     }
 }
 
@@ -3967,7 +4043,26 @@ test "EncryptedExtensions server_certificate_type selection flips only the negot
     try std.testing.expectError(error.BadHandshake, client.parseEncryptedExtensions(try bb.finish()));
 }
 
-test "OCSP staple status decision rejects revoked and soft-passes good or absent" {
+test "must_staple leaf without stapled OCSP rejects" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xa5)));
+    var buf: [1024]u8 = undefined;
+    const der = try x509_selfsign.buildSelfSigned(&buf, .{
+        .common_name = "must-staple.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{0x01},
+        .key_pair = kp,
+        .dns_names = &.{"must-staple.test"},
+        .must_staple = true,
+    });
+    const parsed = try x509.parse(der);
+    try std.testing.expect(parsed.must_staple);
+    try std.testing.expectError(error.BadCertificate, enforceOcspMustStaplePolicy(parsed.must_staple, null));
+    try enforceOcspMustStaplePolicy(parsed.must_staple, "opaque-staple");
+}
+
+test "OCSP staple status decision rejects revoked, unknown, and sibling serial" {
     var parsed = ocsp.Parsed{
         .der = &.{},
         .response_status = .successful,
@@ -3991,7 +4086,45 @@ test "OCSP staple status decision rejects revoked and soft-passes good or absent
 
     parsed.responses[0].cert_status = .good;
     try enforceOcspStatusForSerial(parsed, &[_]u8{0x10});
-    try enforceOcspStatusForSerial(parsed, &[_]u8{0x11});
+    try std.testing.expectError(error.BadCertificate, enforceOcspStatusForSerial(parsed, &[_]u8{0x11}));
+
+    parsed.responses[0].cert_status = .unknown;
+    try std.testing.expectError(error.BadCertificate, enforceOcspStatusForSerial(parsed, &[_]u8{0x10}));
+}
+
+test "exploit: a present OCSP staple for the wrong serial cannot satisfy must-staple" {
+    var parsed = ocsp.Parsed{
+        .der = &.{},
+        .response_status = .successful,
+        .basic_response_der = null,
+        .tbs_response_data_der = &.{},
+        .signature_algorithm_oid = &.{},
+        .signature_value = &.{},
+        .responses = undefined,
+        .response_count = 1,
+    };
+    parsed.responses[0] = .{
+        .hash_algorithm_oid = &.{},
+        .issuer_name_hash = &.{},
+        .issuer_key_hash = &.{},
+        .serial = &[_]u8{0xAA},
+        .cert_status = .good,
+        .this_update = "20260102030405Z",
+        .next_update = "20270102030405Z",
+    };
+    try enforceOcspMustStaplePolicy(true, "present");
+    try std.testing.expectError(error.BadCertificate, enforceOcspStatusForSerial(parsed, &[_]u8{0x10}));
+}
+
+test "exploit: require_crl fails closed on an unusable CRL instead of ignoring it" {
+    try std.testing.expectError(
+        error.BadCertificate,
+        checkCrlRevocation(&[_]u8{ 0x30, 0x00 }, &[_]u8{}, &[_]u8{0x2A}, null, true),
+    );
+    try std.testing.expectError(
+        error.BadCertificate,
+        checkCrlRevocation(&[_]u8{ 0xDE, 0xAD, 0xBE, 0xEF }, &[_]u8{}, &[_]u8{0x2A}, 1_767_225_601, true),
+    );
 }
 
 test "DNS wildcard matching is single-label only" {
@@ -4119,6 +4252,63 @@ test "TLS 1.3 post-handshake: unknown types, empty and truncated fragments are f
     try std.testing.expectEqual(AppRead.control, try client.decryptApp(ku_rec));
 }
 
+test "exploit: TLS 1.3 post-handshake coalesced KeyUpdate flood from the server is rejected" {
+    // Hostile-server regression, mirroring the server-side cap. A KeyUpdate is
+    // five bytes on the wire, so one maximal record can coalesce thousands; each
+    // costs six HKDF-Expand-Label derivations and, when update_requested, an
+    // AEAD-sealed reply appended to our egress queue. Uncapped that is a CPU
+    // multiplier plus a bandwidth amplifier bought with a single record. The cap
+    // must reject the flood while still accepting a legitimately coalesced batch
+    // (RFC 8446 §5.1 permits several messages per record).
+    const allocator = std.testing.allocator;
+
+    const Fragment = struct {
+        fn build(a: Allocator, n: usize) !std.ArrayList(u8) {
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(a);
+            for (0..n) |_| {
+                try writeHandshake(a, &buf, .key_update, &[_]u8{@intFromEnum(KeyUpdateRequest.requested)});
+            }
+            return buf;
+        }
+    };
+
+    const connected = struct {
+        fn open(a: Allocator) !Client {
+            var c = try Client.init(a, .{ .server_name = "example.com", .trust_anchors = &.{} });
+            errdefer c.deinit();
+            c.state = .connected;
+            c.selected_suite = .tls_aes_128_gcm_sha256;
+            c.server_app_keys.key[0..Aes128Gcm.key_length].* = @as([Aes128Gcm.key_length]u8, @splat(0x5A));
+            c.server_app_keys.iv = @as([12]u8, @splat(0xA5));
+            return c;
+        }
+    };
+
+    // One over the cap aborts the connection before the rotation loop's tail.
+    {
+        var client = try connected.open(allocator);
+        defer client.deinit();
+        var frag = try Fragment.build(allocator, max_post_handshake_msgs_per_record + 1);
+        defer frag.deinit(allocator);
+        const rec = try sealRecordAlloc(allocator, .tls_aes_128_gcm_sha256, &client.server_app_keys, 0, .handshake, frag.items);
+        defer allocator.free(rec);
+        try std.testing.expectError(error.BadHandshake, client.decryptApp(rec));
+    }
+
+    // A maximal legitimate batch still succeeds and queues its replies.
+    {
+        var client = try connected.open(allocator);
+        defer client.deinit();
+        var frag = try Fragment.build(allocator, max_post_handshake_msgs_per_record);
+        defer frag.deinit(allocator);
+        const rec = try sealRecordAlloc(allocator, .tls_aes_128_gcm_sha256, &client.server_app_keys, 0, .handshake, frag.items);
+        defer allocator.free(rec);
+        try std.testing.expectEqual(AppRead.control, try client.decryptApp(rec));
+        try std.testing.expect(client.post_handshake_send.items.len > 0);
+    }
+}
+
 /// Build a minimal TLS 1.3 ServerHello body (legacy_version, random, echoed
 /// session id, suite, null compression, then supported_versions=0x0304 and one
 /// key_share entry) for driving parseServerHello directly in tests.
@@ -4184,6 +4374,35 @@ test "TLS 1.3 ServerHello after HRR must keep the HRR cipher suite (RFC 8446 §4
     defer allocator.free(kept);
     const shared = try client.parseServerHello(kept);
     try std.testing.expectEqual(@as(usize, 32), shared.len);
+}
+
+test "exploit: a ServerHello after HRR with no key_share never derives traffic secrets" {
+    const allocator = std.testing.allocator;
+    var client = try Client.init(allocator, .{ .server_name = "example.com", .trust_anchors = &.{} });
+    defer client.deinit();
+    client.hrr_seen = true;
+    client.hrr_suite = .tls_aes_128_gcm_sha256;
+    client.retry_key_share_group = .x25519;
+
+    var exts: std.ArrayList(u8) = .empty;
+    defer exts.deinit(allocator);
+    try appendU16(allocator, &exts, @intFromEnum(tls_extension.ExtensionType.supported_versions));
+    try appendU16(allocator, &exts, 2);
+    try appendU16(allocator, &exts, tls_supported_versions.tls13);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try appendU16(allocator, &body, tls_record.legacy_record_version);
+    try body.appendSlice(allocator, &(@as([32]u8, @splat(0x42))));
+    try body.append(allocator, @intCast(client.legacy_session_id.len));
+    try body.appendSlice(allocator, &client.legacy_session_id);
+    try appendU16(allocator, &body, @intFromEnum(CipherSuite.tls_aes_128_gcm_sha256));
+    try body.append(allocator, 0);
+    try appendU16(allocator, &body, @intCast(exts.items.len));
+    try body.appendSlice(allocator, exts.items);
+
+    try std.testing.expectError(error.MissingExtension, client.parseServerHello(body.items));
+    try std.testing.expect(client.selected_suite == null);
 }
 
 test "TLS 1.3 ServerHello key_share group must be one the ClientHello offered (RFC 8446 §4.2.8)" {
@@ -4525,9 +4744,9 @@ fn crlTestSignedCrlWithRevoked(
 test "checkCrlRevocation fail-open: no clock and unparseable CRL never error" {
     // No trustworthy clock → cannot judge currency → fail-open (returns before
     // touching the CRL) even against a syntactically valid-looking input.
-    try checkCrlRevocation(&[_]u8{ 0x30, 0x00 }, &[_]u8{}, &[_]u8{0x2A}, null);
+    try checkCrlRevocation(&[_]u8{ 0x30, 0x00 }, &[_]u8{}, &[_]u8{0x2A}, null, false);
     // Clock present but the bytes are not a CRL → parse fails → fail-open.
-    try checkCrlRevocation(&[_]u8{ 0xDE, 0xAD, 0xBE, 0xEF }, &[_]u8{}, &[_]u8{0x2A}, 1_767_225_601);
+    try checkCrlRevocation(&[_]u8{ 0xDE, 0xAD, 0xBE, 0xEF }, &[_]u8{}, &[_]u8{0x2A}, 1_767_225_601, false);
 }
 
 test "checkCrlRevocation revokes only a listed serial under an authentic, current CRL" {
@@ -4543,9 +4762,9 @@ test "checkCrlRevocation revokes only a listed serial under an authentic, curren
     const now = parsed.this_update.epoch_seconds + 1; // inside [thisUpdate, nextUpdate)
 
     // Positive: an authentic, current CRL that lists the leaf serial MUST revoke.
-    try std.testing.expectError(error.CertificateRevoked, checkCrlRevocation(der, spki, &[_]u8{0x2A}, now));
+    try std.testing.expectError(error.CertificateRevoked, checkCrlRevocation(der, spki, &[_]u8{0x2A}, now, false));
     // A serial absent from the CRL passes cleanly.
-    try checkCrlRevocation(der, spki, &[_]u8{0x2B}, now);
+    try checkCrlRevocation(der, spki, &[_]u8{0x2B}, now, false);
 }
 
 test "checkCrlRevocation fail-open on wrong issuer key or a stale window" {
@@ -4562,13 +4781,13 @@ test "checkCrlRevocation fail-open on wrong issuer key or a stale window" {
     const attacker = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x77)));
     const attacker_spki = try crlTestEd25519Spki(a, attacker.public_key.toBytes());
     defer a.free(attacker_spki);
-    try checkCrlRevocation(der, attacker_spki, &[_]u8{0x2A}, now);
+    try checkCrlRevocation(der, attacker_spki, &[_]u8{0x2A}, now, false);
 
     // Correct issuer key but the CRL is stale (now == nextUpdate) → fail-open.
     const spki = try crlTestEd25519Spki(a, kp.public_key.toBytes());
     defer a.free(spki);
     const stale = parsed.next_update.?.epoch_seconds;
-    try checkCrlRevocation(der, spki, &[_]u8{0x2A}, stale);
+    try checkCrlRevocation(der, spki, &[_]u8{0x2A}, stale, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -6468,4 +6687,87 @@ test "TLS 1.3 client rejects a name-constrained CA's cross-domain leaf (F1 contr
         error.BadCertificate,
         verifyChainToTrustAnchors(&chain, &anchors, "login.victim-bank.com", null),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial corpus (`zig build test-exploit`).
+//
+// The client half is what reaches out to an ACME CA and to mail relays, so its
+// hostile peer is a malicious (or MITM-substituted) *server*. A stall here is a
+// certificate renewal that never completes, so the framing layer must fail
+// closed rather than wait forever.
+// ---------------------------------------------------------------------------
+
+/// Hand-frame one plaintext record: [type][0x0303][len16][body].
+fn exploitPlainRecord(out: []u8, typ: u8, body: []const u8) []const u8 {
+    out[0] = typ;
+    std.mem.writeInt(u16, out[1..3], 0x0303, .big);
+    std.mem.writeInt(u16, out[3..5], @intCast(body.len), .big);
+    @memcpy(out[5..][0..body.len], body);
+    return out[0 .. 5 + body.len];
+}
+
+test "exploit: a hostile server cannot stall the client with a change_cipher_spec flood" {
+    // Unbounded middlebox-compatibility CCS records would let a server keep an
+    // outbound handshake alive indefinitely without ever answering it.
+    const alloc = std.testing.allocator;
+    var client = try Client.init(alloc, .{ .server_name = "stall.test", .trust_anchors = &.{} });
+    defer client.deinit();
+    const ch = try client.start();
+    defer alloc.free(ch);
+
+    var rec_buf: [16]u8 = undefined;
+    const ccs = exploitPlainRecord(&rec_buf, 20, &.{0x01});
+
+    var sent: usize = 0;
+    while (sent < tls_record.max_change_cipher_spec_records) : (sent += 1) {
+        _ = client.feed(ccs) catch |err| {
+            std.debug.print("legitimate CCS {d} rejected: {s}\n", .{ sent, @errorName(err) });
+            return err;
+        };
+    }
+    try std.testing.expectError(error.BadRecord, client.feed(ccs));
+}
+
+test "exploit: a hostile server cannot stall the client with unknown record types" {
+    // The same "invalid vs incomplete" conflation on the client: an unrecognized
+    // outer content type must terminate, not accumulate in `recv_buf` forever.
+    const alloc = std.testing.allocator;
+    for ([_]u8{ 0, 1, 24, 99, 0xFF }) |bad_type| {
+        var client = try Client.init(alloc, .{ .server_name = "stall.test", .trust_anchors = &.{} });
+        defer client.deinit();
+        const ch = try client.start();
+        defer alloc.free(ch);
+
+        var rec_buf: [64]u8 = undefined;
+        const rec = exploitPlainRecord(&rec_buf, bad_type, "payload");
+        try std.testing.expectError(error.BadRecord, client.feed(rec));
+    }
+}
+
+test "exploit: a server record declaring more than 2^14+256 is rejected by the client" {
+    const alloc = std.testing.allocator;
+    var client = try Client.init(alloc, .{ .server_name = "stall.test", .trust_anchors = &.{} });
+    defer client.deinit();
+    const ch = try client.start();
+    defer alloc.free(ch);
+
+    const header = [_]u8{ 22, 0x03, 0x03, 0xFF, 0xFF };
+    try std.testing.expectError(error.BadRecord, client.feed(&header));
+}
+
+test "exploit: a change_cipher_spec with an illegal body is rejected by the client" {
+    const alloc = std.testing.allocator;
+    var big_body: [512]u8 = @splat(0x01);
+    const cases: []const []const u8 = &.{ &.{}, &.{0x00}, &.{0x02}, &.{ 0x01, 0x01 }, &big_body };
+    for (cases) |body| {
+        var client = try Client.init(alloc, .{ .server_name = "stall.test", .trust_anchors = &.{} });
+        defer client.deinit();
+        const ch = try client.start();
+        defer alloc.free(ch);
+
+        var rec_buf: [1024]u8 = undefined;
+        const rec = exploitPlainRecord(&rec_buf, 20, body);
+        try std.testing.expectError(error.BadRecord, client.feed(rec));
+    }
 }

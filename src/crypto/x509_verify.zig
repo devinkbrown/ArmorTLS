@@ -1,4 +1,4 @@
-﻿// SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
+// SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! X.509 verification helpers for TLS and CERTFP plumbing.
@@ -15,16 +15,16 @@
 //! self-signed root**: every certificate `chain[i]` is signed by `chain[i+1]`,
 //! the issuer/subject distinguished names link, and the final certificate is
 //! self-issued with a signature that verifies under its own embedded key. It
-//! does NOT by itself establish trust â€” a self-signed root verifying its own
+//! does NOT by itself establish trust — a self-signed root verifying its own
 //! signature proves only that the chain is internally consistent, not that the
 //! root is one the caller chose to trust.
 //!
 //! The CALLER must still enforce:
-//!   * **Anchoring** â€” that the self-signed root (or a pinned leaf) is actually
+//!   * **Anchoring** — that the self-signed root (or a pinned leaf) is actually
 //!     trusted, e.g. by matching it against a configured CA set, or by
 //!     CertFP/SPKI pinning. `tls_client.zig`'s `verifyChainToTrustAnchors`
 //!     performs the configured-anchor form for the outbound/admin TLS client.
-//!   * **Naming** â€” that a leaf's SAN matches the expected hostname.
+//!   * **Naming** — that a leaf's SAN matches the expected hostname.
 //!
 //! This module is used for OUTBOUND/admin CA-chain verification. It is
 //! deliberately independent of CertFP-based SASL EXTERNAL, which authenticates a
@@ -40,13 +40,13 @@ const slh_dsa = @import("slh_dsa.zig");
 
 /// std ECDSA over P-384 with SHA-384. Used only for the ecdsa-with-SHA384 chain
 /// branch, whose P-384 issuer key is parsed straight from the SPKI (see
-/// `verifyEcdsaP384`) â€” `x509.extractPublicKey`/`SubjectPublicKey` deliberately
+/// `verifyEcdsaP384`) — `x509.extractPublicKey`/`SubjectPublicKey` deliberately
 /// do not model P-384 (adding a union member has broad blast radius).
 const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
 
-/// id-ecPublicKey (1.2.840.10045.2.1) â€” the SPKI algorithm OID for EC keys.
+/// id-ecPublicKey (1.2.840.10045.2.1) — the SPKI algorithm OID for EC keys.
 const oid_ec_public_key = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 };
-/// secp384r1 / ansip384r1 (1.3.132.0.34) â€” the EC named-curve parameter OID.
+/// secp384r1 / ansip384r1 (1.3.132.0.34) — the EC named-curve parameter OID.
 const oid_secp384r1 = [_]u8{ 0x2B, 0x81, 0x04, 0x00, 0x22 };
 
 pub const Digest = hash.Sha256.Digest;
@@ -80,19 +80,19 @@ const SigOid = struct {
     /// sha512WithRSAEncryption (1.2.840.113549.1.1.13).
     const rsa_sha512 = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D };
     /// id-RSASSA-PSS (1.2.840.113549.1.1.10). Unlike the sha*WithRSAEncryption
-    /// OIDs, this one does NOT name the hash/salt â€” those live in the
+    /// OIDs, this one does NOT name the hash/salt — those live in the
     /// AlgorithmIdentifier `parameters` (RSASSA-PSS-params) and must be parsed.
     const rsassa_pss = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A };
     /// ecdsa-with-SHA256 (1.2.840.10045.4.3.2).
     const ecdsa_sha256 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
-    /// ecdsa-with-SHA384 (1.2.840.10045.4.3.3) â€” signed by a P-384 issuer key.
+    /// ecdsa-with-SHA384 (1.2.840.10045.4.3.3) — signed by a P-384 issuer key.
     const ecdsa_sha384 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03 };
     /// id-Ed25519 (1.3.101.112).
     const ed25519 = [_]u8{ 0x2B, 0x65, 0x70 };
     /// id-ML-DSA-44 (2.16.840.1.101.3.4.3.17). See id-ML-DSA-65 below.
     const ml_dsa_44 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
     /// id-ML-DSA-65 (2.16.840.1.101.3.4.3.18). Like Ed25519, this OID names no
-    /// hash/params â€” ML-DSA signs the message directly and the certificate's
+    /// hash/params — ML-DSA signs the message directly and the certificate's
     /// signatureAlgorithm carries an absent parameters field
     /// (draft-ietf-lamps-dilithium-certificates).
     const ml_dsa_65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
@@ -101,13 +101,13 @@ const SigOid = struct {
 };
 
 /// One SLH-DSA parameter set for the certificate-signature dispatch table. Like
-/// ML-DSA, the id-slh-dsa-* OID names no hash/params â€” SLH-DSA signs the message
+/// ML-DSA, the id-slh-dsa-* OID names no hash/params — SLH-DSA signs the message
 /// directly and the certificate's signatureAlgorithm carries an absent parameters
 /// field (draft-ietf-lamps-x509-slhdsa). The verify context is empty for X.509.
 const SlhDsaSet = struct {
     /// Full 9-byte OID, 2.16.840.1.101.3.4.3.{20..31}.
     oid: [9]u8,
-    /// Raw public-key length (PK.seed â€– PK.root = 2n).
+    /// Raw public-key length (PK.seed ‖ PK.root = 2n).
     pk_len: usize,
     verify: *const fn (pk: []const u8, msg: []const u8, ctx: []const u8, sig: []const u8) bool,
 };
@@ -249,7 +249,7 @@ pub fn verifySimpleChain(chain_der: []const []const u8) Error!void {
 ///
 /// Public so external chain verifiers (e.g. the TLS 1.2/1.3 clients' trust-anchor
 /// checks) can delegate the signature primitive here and inherit the full sig-alg
-/// set â€” RSA PKCS#1 SHA-256/384/512, RSASSA-PSS, ECDSA P-256/P-384, Ed25519 â€”
+/// set — RSA PKCS#1 SHA-256/384/512, RSASSA-PSS, ECDSA P-256/P-384, Ed25519 —
 /// instead of re-implementing a narrower dispatch. Both `LinkInfo`s come from
 /// `linkInfo`.
 pub fn verifySignedBy(child: LinkInfo, issuer: LinkInfo) Error!void {
@@ -270,8 +270,8 @@ pub fn verifySimpleChainAt(chain_der: []const []const u8, now_epoch_seconds: i64
 /// NOT be held to `verifySimpleChain`'s client-anchoring rules: a real CA-issued
 /// server chain never ships a self-signed root (`NotSelfSigned`), and its
 /// issuing intermediate may use a key type/curve the server does not itself sign
-/// with â€” e.g. a P-384 Let's Encrypt intermediate â€” which `verifySimpleChain`
-/// would reject as `UnsupportedKey` while verifying the leafâ†’issuer signature.
+/// with — e.g. a P-384 Let's Encrypt intermediate — which `verifySimpleChain`
+/// would reject as `UnsupportedKey` while verifying the leaf→issuer signature.
 ///
 /// So validate only what the server actually owns: the LEAF must parse and be
 /// within its validity window. Intermediates are relayed verbatim and never
@@ -288,7 +288,7 @@ pub fn validateServerChainAt(chain_der: []const []const u8, now_epoch_seconds: i
 /// two engines cannot silently diverge on path-length enforcement.
 pub const CaPathFact = struct { path_len: ?u32, self_issued: bool };
 
-/// RFC 5280 Â§4.2.1.10 / Â§6.1.4(m): pathLenConstraint enforcement. `facts[0]`
+/// RFC 5280 §4.2.1.10 / §6.1.4(m): pathLenConstraint enforcement. `facts[0]`
 /// is the leaf; `facts[1..]` are the CAs from the leaf toward the trust
 /// anchor. A CA's pathLenConstraint bounds the number of NON-self-issued
 /// intermediate CAs strictly between it and the leaf. This per-CA check is
@@ -322,15 +322,20 @@ pub fn buildPathFacts(chain: []const []const u8, out: []CaPathFact) usize {
 }
 
 /// Enforce an issuing CA's NameConstraints (dNSName) against the leaf's SAN
-/// dNSNames (RFC 5280 Â§4.2.1.10). Each leaf name must match no excluded
+/// dNSNames (RFC 5280 §4.2.1.10). Each leaf name must match no excluded
 /// subtree and, when permitted dNSName subtrees exist, at least one permitted
 /// subtree. Shared by the TLS 1.3 and hardened TLS 1.2 clients so a
-/// name-constrained CA in the anchor set is enforced identically by both â€”
+/// name-constrained CA in the anchor set is enforced identically by both —
 /// previously the TLS 1.2 client omitted this check entirely, letting a
 /// name-constrained sub-CA mint an out-of-scope leaf that TLS 1.3 correctly
 /// rejected but TLS 1.2 silently accepted.
 pub fn enforceNameConstraints(issuer: x509.Certificate, leaf: x509.Certificate) Error!void {
     if (!issuer.name_constraints_present) return;
+    // RFC 5280 §4.2.1.10: a constraint we cannot match (iPAddress, rfc822Name,
+    // directoryName, URI, or a non-zero minimum / present maximum) must not be
+    // ignored — otherwise a name-constrained CA can mint an out-of-scope IP
+    // or mailbox that this DNS-only matcher would silently accept.
+    if (issuer.nc_unsupported_name_form) return error.BadCertificate;
     var li: usize = 0;
     while (li < leaf.san_dns_count) : (li += 1) {
         const name = leaf.san_dns[li];
@@ -384,13 +389,13 @@ fn asciiEndsWithIgnoreCase(name: []const u8, suffix: []const u8) bool {
 
 test "enforcePathLen: pathLenConstraint bounds intermediates below a CA" {
     const F = CaPathFact;
-    // Normal chain [leaf, R3(pathLen:0), root]: 0 intermediates below R3 â€” OK.
+    // Normal chain [leaf, R3(pathLen:0), root]: 0 intermediates below R3 — OK.
     try enforcePathLen(&[_]F{
         .{ .path_len = null, .self_issued = false },
         .{ .path_len = 0, .self_issued = false },
     });
     // [leaf, subCA, root(pathLen:0)]: subCA is a non-self-issued intermediate
-    // below the pathLen:0 root â€” REJECT.
+    // below the pathLen:0 root — REJECT.
     try std.testing.expectError(error.BadCertificate, enforcePathLen(&[_]F{
         .{ .path_len = null, .self_issued = false },
         .{ .path_len = null, .self_issued = false },
@@ -402,7 +407,7 @@ test "enforcePathLen: pathLenConstraint bounds intermediates below a CA" {
         .{ .path_len = null, .self_issued = false },
         .{ .path_len = 1, .self_issued = false },
     });
-    // Two intermediates below a pathLen:1 CA â€” REJECT.
+    // Two intermediates below a pathLen:1 CA — REJECT.
     try std.testing.expectError(error.BadCertificate, enforcePathLen(&[_]F{
         .{ .path_len = null, .self_issued = false },
         .{ .path_len = null, .self_issued = false },
@@ -454,6 +459,19 @@ test "enforceNameConstraints applies permitted + excluded dNSName subtrees" {
     const plain = std.mem.zeroes(x509.Certificate);
     leaf.san_dns[0] = "anything.test";
     try enforceNameConstraints(plain, leaf);
+}
+
+test "exploit: NameConstraints with an unenforced name form fail closed" {
+    var issuer = std.mem.zeroes(x509.Certificate);
+    issuer.name_constraints_present = true;
+    issuer.nc_unsupported_name_form = true;
+    issuer.nc_permitted_dns[0] = "example.com";
+    issuer.nc_permitted_dns_count = 1;
+
+    var leaf = std.mem.zeroes(x509.Certificate);
+    leaf.san_dns[0] = "host.example.com";
+    leaf.san_dns_count = 1;
+    try std.testing.expectError(error.BadCertificate, enforceNameConstraints(issuer, leaf));
 }
 
 fn requireSignature(info: LinkInfo) Error!void {
@@ -526,12 +544,12 @@ fn signatureBytes(tlv: x509.Tlv) x509.Error![]const u8 {
 /// `signed.sig_alg_oid`.
 ///
 /// Dispatches on the signature-algorithm OID:
-///   * sha256/384/512WithRSAEncryption â†’ RSASSA-PKCS1-v1_5 over the matching SHA
-///   * id-RSASSA-PSS                    â†’ RSASSA-PSS; hash/MGF/salt come from the
+///   * sha256/384/512WithRSAEncryption → RSASSA-PKCS1-v1_5 over the matching SHA
+///   * id-RSASSA-PSS                    → RSASSA-PSS; hash/MGF/salt come from the
 ///                                        `sig_alg_params` (RSASSA-PSS-params)
-///   * ecdsa-with-SHA256 (P-256)       â†’ ECDSA/P-256/SHA-256
-///   * ecdsa-with-SHA384 (P-384)       â†’ ECDSA/P-384/SHA-384
-///   * id-Ed25519                       â†’ Ed25519 (signs the TBS directly)
+///   * ecdsa-with-SHA256 (P-256)       → ECDSA/P-256/SHA-256
+///   * ecdsa-with-SHA384 (P-384)       → ECDSA/P-384/SHA-384
+///   * id-Ed25519                       → Ed25519 (signs the TBS directly)
 ///
 /// `sig_alg_params` is the raw AlgorithmIdentifier `parameters` TLV from the
 /// outer signatureAlgorithm (see `LinkInfo.sig_alg_params`); it is only consumed
@@ -549,7 +567,7 @@ pub fn verifyCertSignature(
     issuer_spki: []const u8,
 ) Error!void {
     // ML-DSA is a post-quantum scheme with a raw (non-union) public key, so each
-    // parameter set is dispatched before the classical `extractPublicKey` â€” the
+    // parameter set is dispatched before the classical `extractPublicKey` — the
     // PQ path never touches the `SubjectPublicKey` union that unrelated verifiers
     // switch over. The context string is empty for X.509 certificate signatures
     // (draft-ietf-lamps-dilithium-certificates). Each arm extracts a key whose
@@ -582,8 +600,8 @@ pub fn verifyCertSignature(
     }
     // ecdsa-with-SHA384 verifies under a P-384 issuer key, which the shared
     // x509.SubjectPublicKey union deliberately does not model (adding a member
-    // there has broad blast radius â€” e.g. the JWT verifier's exhaustive switch).
-    // Parse the P-384 point from the issuer SPKI locally, fail-closed â€” and do it
+    // there has broad blast radius — e.g. the JWT verifier's exhaustive switch).
+    // Parse the P-384 point from the issuer SPKI locally, fail-closed — and do it
     // BEFORE `extractPublicKey`, which would reject a P-384 SPKI as UnsupportedKey.
     if (std.mem.eql(u8, sig_alg_oid, &SigOid.ecdsa_sha384)) {
         return verifyEcdsaP384(issuer_spki, cert_tbs, sig_value);
@@ -632,14 +650,14 @@ fn verifyRsaPkcs1(
 // RSASSA-PSS.
 //
 // The id-RSASSA-PSS OID names neither the hash nor the salt length; both live
-// in the AlgorithmIdentifier `parameters` (RSASSA-PSS-params, RFC 4055 Â§3.1).
+// in the AlgorithmIdentifier `parameters` (RSASSA-PSS-params, RFC 4055 §3.1).
 // `parsePssParams` decodes and *validates* those parameters fail-closed before
 // any signature math runs, so a certificate can never steer the verifier into an
 // implicit-SHA1 configuration or an unbounded salt.
 // ---------------------------------------------------------------------------
 
 /// Hard cap on an accepted PSS `saltLength` (bytes). A conformant PSS salt is the
-/// hash length (â‰¤ 64). This bound is a SECURITY boundary, not a compat knob: the
+/// hash length (≤ 64). This bound is a SECURITY boundary, not a compat knob: the
 /// value is attacker-controlled (it comes from the certificate) and feeds an
 /// addition in `rsa_verify.verifyPss` that would overflow a `usize` in a
 /// ReleaseFast build on a huge value. Capping here fails closed at the edge.
@@ -651,11 +669,11 @@ pub const PssParams = struct {
     salt_len: usize,
 };
 
-/// [2] context-specific constructed (saltLength) â€” not in `x509.Tag`.
+/// [2] context-specific constructed (saltLength) — not in `x509.Tag`.
 const context_2_constructed: u8 = 0xA2;
 
 /// Hash OIDs that may appear inside RSASSA-PSS-params (SHA-1 is deliberately
-/// absent â€” see `pssHashFromOid`).
+/// absent — see `pssHashFromOid`).
 const PssHashOid = struct {
     /// id-sha256 (2.16.840.1.101.3.4.2.1).
     const sha256 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01 };
@@ -677,7 +695,7 @@ fn verifyRsaPss(
         .rsa => |k| k,
         else => return error.BadSignature,
     };
-    // A PSS OID with no parameters is malformed â€” fail closed, never default.
+    // A PSS OID with no parameters is malformed — fail closed, never default.
     const params = try parsePssParams(params_der orelse return error.BadSignature);
     var digest: [64]u8 = undefined;
     const digest_slice = digest[0..params.hash.digestLen()];
@@ -692,12 +710,12 @@ fn verifyRsaPss(
     }
 }
 
-/// Parse and validate RSASSA-PSS-params (RFC 4055 Â§3.1). Fail-closed:
-///   * `hashAlgorithm` [0] MUST be present and one of SHA-256/384/512 â€” the
+/// Parse and validate RSASSA-PSS-params (RFC 4055 §3.1). Fail-closed:
+///   * `hashAlgorithm` [0] MUST be present and one of SHA-256/384/512 — the
 ///     `sha1` DEFAULT is rejected (an omitted field means SHA-1, which we never
 ///     accept),
 ///   * `maskGenAlgorithm` [1] MUST be present, MGF1, over the SAME hash,
-///   * `saltLength` [2] MUST be present, non-negative, and â‰¤ `max_pss_salt_len`,
+///   * `saltLength` [2] MUST be present, non-negative, and ≤ `max_pss_salt_len`,
 ///   * `trailerField` [3], if present, MUST be 1 (the sole defined value).
 ///
 /// `params_der` is the raw parameters TLV (the `RSASSA-PSS-params` SEQUENCE).
@@ -707,14 +725,14 @@ pub fn parsePssParams(params_der: []const u8) Error!PssParams {
     try top.expectEmpty();
     var r = try top.child(seq);
 
-    // hashAlgorithm [0] EXPLICIT AlgorithmIdentifier â€” REQUIRED.
+    // hashAlgorithm [0] EXPLICIT AlgorithmIdentifier — REQUIRED.
     if (!r.hasRemaining() or try r.peekTag() != x509.Tag.context_0_constructed) {
         return error.UnsupportedSigAlg;
     }
     const hash_alg_id = try readExplicitAlgId(r, try r.readTlv());
     const hash_alg = try pssHashFromOid(hash_alg_id.oid, hash_alg_id.params);
 
-    // maskGenAlgorithm [1] EXPLICIT AlgorithmIdentifier â€” REQUIRED = MGF1(hash).
+    // maskGenAlgorithm [1] EXPLICIT AlgorithmIdentifier — REQUIRED = MGF1(hash).
     if (!r.hasRemaining() or try r.peekTag() != x509.Tag.context_1_constructed) {
         return error.UnsupportedSigAlg;
     }
@@ -726,13 +744,13 @@ pub fn parsePssParams(params_der: []const u8) Error!PssParams {
     const mgf_hash = try pssHashFromOid(mgf_inner.oid, mgf_inner.params);
     if (mgf_hash != hash_alg) return error.BadSignature;
 
-    // saltLength [2] EXPLICIT INTEGER â€” REQUIRED (never accept the 20 DEFAULT).
+    // saltLength [2] EXPLICIT INTEGER — REQUIRED (never accept the 20 DEFAULT).
     if (!r.hasRemaining() or try r.peekTag() != context_2_constructed) {
         return error.UnsupportedSigAlg;
     }
     const salt_len = try readExplicitSaltLen(r, try r.readTlv());
 
-    // trailerField [3] EXPLICIT INTEGER DEFAULT 1 â€” if present it MUST be 1.
+    // trailerField [3] EXPLICIT INTEGER DEFAULT 1 — if present it MUST be 1.
     if (r.hasRemaining()) {
         if (try r.peekTag() != x509.Tag.context_3_constructed) return error.BadSignature;
         try requireTrailerFieldOne(r, try r.readTlv());
@@ -838,7 +856,7 @@ fn verifyEcdsaP256(key: x509.SubjectPublicKey, tbs: []const u8, sig: []const u8)
 /// Verify an ecdsa-with-SHA384 signature under the P-384 issuer key carried in
 /// `issuer_spki`. `EcdsaP384.PublicKey.fromSec1` validates the point (length and
 /// on-curve); `.verify` hashes `tbs` with SHA-384 internally. Any structural or
-/// key-family mismatch fails closed as `BadSignature` â€” a P-384 signature can
+/// key-family mismatch fails closed as `BadSignature` — a P-384 signature can
 /// only have been produced by a P-384 key.
 fn verifyEcdsaP384(issuer_spki: []const u8, tbs: []const u8, sig: []const u8) Error!void {
     const sec1 = try ecP384PointFromSpki(issuer_spki);
@@ -1110,7 +1128,7 @@ fn writeSpkiEd25519(w: *W, pub_key: [32]u8) void {
 
 /// Mint a leaf cert whose issuer DN is `issuer_cn`, subject DN is `subject_cn`,
 /// embedding `subject_pub`, signed (Ed25519) with `issuer_kp`. Returns the DER
-/// in `out`. `pub` so sibling crypto tests can mint an issuerâ‰ subject leaf (e.g.
+/// in `out`. `pub` so sibling crypto tests can mint an issuer≠subject leaf (e.g.
 /// the signature_algorithms_cert chain-conformance tests in `tls_server.zig`).
 pub fn mintEd25519Leaf(
     out: []u8,
@@ -1170,7 +1188,7 @@ const CertExtOpts = struct {
     path_len: ?u8 = null,
     /// SubjectAltName dNSName entries.
     dns_names: []const []const u8 = &.{},
-    /// NameConstraints permittedSubtrees (dNSName only; no excludedSubtrees â€”
+    /// NameConstraints permittedSubtrees (dNSName only; no excludedSubtrees —
     /// the F1 regression tests below only need permitted-subtree rejection).
     permitted_dns: []const []const u8 = &.{},
 };
@@ -1204,10 +1222,10 @@ fn writeSanExt(w: *W, dns_names: []const []const u8) void {
     writeExtTlv(w, &oid_subject_alt_name_bytes, v.bytes());
 }
 
-/// NameConstraints permittedSubtrees only (RFC 5280 Â§4.2.1.10):
+/// NameConstraints permittedSubtrees only (RFC 5280 §4.2.1.10):
 /// SEQUENCE { permittedSubtrees [0] GeneralSubtrees }, GeneralSubtrees =
 /// SEQUENCE OF GeneralSubtree, GeneralSubtree = SEQUENCE { base GeneralName }
-/// (minimum/maximum omitted â€” both OPTIONAL/DEFAULT).
+/// (minimum/maximum omitted — both OPTIONAL/DEFAULT).
 fn writeNameConstraintsExt(w: *W, permitted_dns: []const []const u8) void {
     var subtrees_body: [160]u8 = undefined;
     var sb = W.init(&subtrees_body);
@@ -1230,7 +1248,7 @@ fn writeNameConstraintsExt(w: *W, permitted_dns: []const []const u8) void {
 /// `subject_cn`, self-signed when the two DNs and `signing_kp` describe the
 /// same certificate) carrying the extensions in `opts`. `mintEd25519Leaf`
 /// above has no extensions support at all, and none of `x509_selfsign.zig`'s
-/// builders support NameConstraints or an Ed25519 "issued by" CA â€” this helper
+/// builders support NameConstraints or an Ed25519 "issued by" CA — this helper
 /// exists only for the F1 NameConstraints/pathLenConstraint enforcement
 /// regression tests below (and their mirror in `tls12_client.zig`/
 /// `tls_client.zig`), which need small, fully ad hoc chains. `pub` so both
@@ -1447,6 +1465,19 @@ test "unsupported signature algorithm is rejected with UnsupportedSigAlg" {
     );
 }
 
+test "exploit: sha1WithRSAEncryption certificate signatures are rejected" {
+    const fixture = try testDer();
+    defer fixture.deinit();
+    const info = try linkInfo(fixture.der);
+    // 1.2.840.113549.1.1.5 — sha1WithRSAEncryption. Dispatch must not fall
+    // through to a PKCS#1 SHA-1 verify even if the SPKI is RSA-shaped.
+    const sha1_rsa = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05 };
+    try std.testing.expectError(
+        error.UnsupportedSigAlg,
+        verifyCertSignature(info.tbs_der, info.signature_der, &sha1_rsa, info.sig_alg_params, info.spki_der),
+    );
+}
+
 test "expired certificate is rejected by verifySimpleChainAt" {
     const root_kp = try ed25519KpFromSeed(0x0a);
     var root_buf: [512]u8 = undefined;
@@ -1466,9 +1497,19 @@ test "expired certificate is rejected by verifySimpleChainAt" {
     try std.testing.expectError(error.NotYetValid, verifySimpleChainAt(&chain, not_before - 1));
 }
 
-// Daemon bootstrap test lives in onyx-server; ArmorTLS is package-only.
 test "bootstrapped Ed25519 self-signed leaf still validates with real signature checks" {
-    return error.SkipZigTest;
+    const tls_certs = @import("../daemon/tls_certs.zig");
+    var loaded = try tls_certs.loadOrBootstrap(std.testing.allocator, std.testing.io, .{
+        .enabled = true,
+        .dns_name = "bootstrap.test",
+    });
+    defer loaded.deinit(std.testing.allocator);
+
+    // The daemon's own bootstrap chain must pass the upgraded, signature-checking
+    // verifier (this is what main.zig's validateTlsChain runs at boot).
+    try verifySimpleChain(loaded.cert_chain);
+    const cert = try x509.parse(loaded.cert_chain[0]);
+    try verifySimpleChainAt(loaded.cert_chain, cert.not_before.epoch_seconds + 1);
 }
 
 fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
@@ -1482,26 +1523,26 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
 //
 // Test signatures use a self-verifying Mersenne modulus n = M2203 = 2^2203 - 1
 // (a known Mersenne PRIME) with e = d = n - 2. Because n is prime,
-// x^(n-1) â‰¡ 1 (mod n) (Fermat), and eÂ·d â‰¡ (-1)(-1) â‰¡ 1 (mod n-1), so
-// s = EM^d and EM = s^e round-trip through a single public modexp â€” NO key
+// x^(n-1) ≡ 1 (mod n) (Fermat), and e·d ≡ (-1)(-1) ≡ 1 (mod n-1), so
+// s = EM^d and EM = s^e round-trip through a single public modexp — NO key
 // generation, NO modular inverse, NO external tooling. M2203 is the smallest
 // Mersenne prime at or above rsa_verify's 2048-bit modern-hardening floor, so
 // verifyCertSignature still accepts the key (M1279, the prior vector, is now
 // refused). At 276 bytes it carries SHA-512 with a 64-byte salt, and its
-// emBits = 2202 â‡’ emLen = 276 keeps 6 non-byte-aligned top bits, so the PSS
+// emBits = 2202 ⇒ emLen = 276 keeps 6 non-byte-aligned top bits, so the PSS
 // top-bit masking path stays exercised (M2281's emBits = 2280 would not).
 //
-// The EMSA-PSS-ENCODE below is written straight from RFC 8017 Â§9.1.1 and is
+// The EMSA-PSS-ENCODE below is written straight from RFC 8017 §9.1.1 and is
 // deliberately independent of the verify path under test (its hashing and MGF1
 // use std.crypto directly, not rsa_verify's helpers).
 // ===========================================================================
 
 const m2203_n = blk: {
     var n: [276]u8 = @splat(0xFF);
-    n[0] = 0x07; // 2^2203 - 1 has 2203 set bits â‡’ top byte 0x07, then 275Ã—0xFF
+    n[0] = 0x07; // 2^2203 - 1 has 2203 set bits ⇒ top byte 0x07, then 275×0xFF
     break :blk n;
 };
-// n - 2: identical to n except the least-significant byte 0xFF â†’ 0xFD.
+// n - 2: identical to n except the least-significant byte 0xFF → 0xFD.
 const m2203_ed = blk: {
     var d: [276]u8 = @splat(0xFF);
     d[0] = 0x07;
@@ -1509,7 +1550,7 @@ const m2203_ed = blk: {
     break :blk d;
 };
 
-/// id-sha1 (1.3.14.3.2.26) â€” used only to prove PSS-with-SHA-1 is rejected.
+/// id-sha1 (1.3.14.3.2.26) — used only to prove PSS-with-SHA-1 is rejected.
 const oid_sha1 = [_]u8{ 0x2B, 0x0E, 0x03, 0x02, 0x1A };
 
 fn testHash(alg: rsa_verify.HashAlg, msg: []const u8, out: []u8) void {
@@ -1520,7 +1561,7 @@ fn testHash(alg: rsa_verify.HashAlg, msg: []const u8, out: []u8) void {
     }
 }
 
-/// MGF1 (RFC 8017 Â§B.2.1), written directly (mask is produced, not XORed) so the
+/// MGF1 (RFC 8017 §B.2.1), written directly (mask is produced, not XORed) so the
 /// encoder does not lean on the module under test.
 fn testMgf1(alg: rsa_verify.HashAlg, seed: []const u8, mask_out: []u8) void {
     const h_len = alg.digestLen();
@@ -1578,7 +1619,7 @@ fn testSignPss(
     const top_bits: u3 = @intCast(8 * em_len - em_bits);
     if (top_bits != 0) db[0] &= @as(u8, 0xFF) >> top_bits;
 
-    var em: [320]u8 = undefined; // â‰¥ emLen (276 for the M2203 test modulus)
+    var em: [320]u8 = undefined; // ≥ emLen (276 for the M2203 test modulus)
     @memcpy(em[0..db_len], db[0..db_len]);
     @memcpy(em[db_len..][0..h_len], hbuf[0..h_len]);
     em[em_len - 1] = 0xbc;
@@ -1789,7 +1830,7 @@ test "verifyCertSignature rejects RSASSA-PSS with a missing/oversized salt (fail
     const spki = testBuildRsaSpki(&spki_buf, &m2203_n, &m2203_ed);
     const sig = @as([276]u8, @splat(0)); // full M2203 modulus length
 
-    // saltLength = 4096, far above the max_pss_salt_len (512) cap â†’ reject.
+    // saltLength = 4096, far above the max_pss_salt_len (512) cap → reject.
     var over_buf: [256]u8 = undefined;
     const over = testBuildPssParams(&over_buf, .{
         .hash_oid = &PssHashOid.sha256,
@@ -1801,7 +1842,7 @@ test "verifyCertSignature rejects RSASSA-PSS with a missing/oversized salt (fail
         verifyCertSignature("x", &sig, &SigOid.rsassa_pss, over, spki),
     );
 
-    // A PSS OID with absent parameters is malformed â†’ reject (never default).
+    // A PSS OID with absent parameters is malformed → reject (never default).
     try std.testing.expectError(
         error.BadSignature,
         verifyCertSignature("x", &sig, &SigOid.rsassa_pss, null, spki),
@@ -1835,7 +1876,7 @@ test "parsePssParams accepts the three supported hashes with matching MGF1" {
 }
 
 test "parsePssParams is fail-closed on SHA-1, MGF/hash mismatch, oversized salt, trailer, and malformed input" {
-    // A) SHA-1 hashAlgorithm (and MGF1-SHA1) â†’ never accepted.
+    // A) SHA-1 hashAlgorithm (and MGF1-SHA1) → never accepted.
     var a_buf: [256]u8 = undefined;
     const a = testBuildPssParams(&a_buf, .{
         .hash_oid = &oid_sha1,
@@ -1844,7 +1885,7 @@ test "parsePssParams is fail-closed on SHA-1, MGF/hash mismatch, oversized salt,
     });
     try std.testing.expectError(error.UnsupportedSigAlg, parsePssParams(a));
 
-    // B) hashAlgorithm SHA-256 but MGF1 inner hash SHA-512 â†’ mismatch.
+    // B) hashAlgorithm SHA-256 but MGF1 inner hash SHA-512 → mismatch.
     var b_buf: [256]u8 = undefined;
     const b = testBuildPssParams(&b_buf, .{
         .hash_oid = &PssHashOid.sha256,
@@ -1853,7 +1894,7 @@ test "parsePssParams is fail-closed on SHA-1, MGF/hash mismatch, oversized salt,
     });
     try std.testing.expectError(error.BadSignature, parsePssParams(b));
 
-    // C) oversized saltLength (513 = 0x0201, one past the cap) â†’ reject.
+    // C) oversized saltLength (513 = 0x0201, one past the cap) → reject.
     var c_buf: [256]u8 = undefined;
     const c = testBuildPssParams(&c_buf, .{
         .hash_oid = &PssHashOid.sha256,
@@ -1862,7 +1903,7 @@ test "parsePssParams is fail-closed on SHA-1, MGF/hash mismatch, oversized salt,
     });
     try std.testing.expectError(error.BadSignature, parsePssParams(c));
 
-    // D) missing saltLength [2] â†’ reject (never fall back to the DEFAULT 20).
+    // D) missing saltLength [2] → reject (never fall back to the DEFAULT 20).
     var d_buf: [256]u8 = undefined;
     const d = testBuildPssParams(&d_buf, .{
         .hash_oid = &PssHashOid.sha256,
@@ -1871,7 +1912,7 @@ test "parsePssParams is fail-closed on SHA-1, MGF/hash mismatch, oversized salt,
     });
     try std.testing.expectError(error.UnsupportedSigAlg, parsePssParams(d));
 
-    // E) trailerField = 2 (only 1 is defined) â†’ reject.
+    // E) trailerField = 2 (only 1 is defined) → reject.
     var e_buf: [256]u8 = undefined;
     const e = testBuildPssParams(&e_buf, .{
         .hash_oid = &PssHashOid.sha256,
@@ -1881,11 +1922,11 @@ test "parsePssParams is fail-closed on SHA-1, MGF/hash mismatch, oversized salt,
     });
     try std.testing.expectError(error.BadSignature, parsePssParams(e));
 
-    // F) a non-SEQUENCE / truncated blob â†’ structural parse error.
+    // F) a non-SEQUENCE / truncated blob → structural parse error.
     try std.testing.expectError(error.InvalidTag, parsePssParams(&[_]u8{ 0x05, 0x00 }));
     try std.testing.expectError(error.Truncated, parsePssParams(&[_]u8{0x30}));
 
-    // G) negative saltLength (INTEGER 0x80) â†’ reject.
+    // G) negative saltLength (INTEGER 0x80) → reject.
     var g_buf: [256]u8 = undefined;
     const g = testBuildPssParams(&g_buf, .{
         .hash_oid = &PssHashOid.sha256,

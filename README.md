@@ -27,7 +27,12 @@ src/
   proto/             TLS wire codecs (SNI, extensions, PEM, …)
   substrate/
     platform.zig     OS entropy / clocks (Linux, Windows, libc targets)
+  daemon/
+    tls_certs.zig    bootstrap helper imported by an x509-verify test
 ```
+
+Synced from Onyx Server **0.7.0**. Relative imports stay mechanical so later
+upstream merges are a directory copy.
 
 Relative imports match Onyx Server (`crypto` ↔ `proto` ↔ `substrate`), so
 upstream merges stay mechanical.
