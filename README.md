@@ -15,7 +15,7 @@ POSIX socket API — engines are **socketless**; you own TCP I/O.
 
 ## Requirements
 
-- Zig **0.17.0-dev** (same pin family as Onyx Server)
+- Zig **0.17.0** (same pin as Onyx Server)
 - **64-bit** targets only
 
 ## Layout
@@ -27,11 +27,13 @@ src/
   proto/             TLS wire codecs (SNI, extensions, PEM, …)
   substrate/
     platform.zig     OS entropy / clocks (Linux, Windows, libc targets)
+    rtp_nack.zig     imported by a platform.zig test
   daemon/
     tls_certs.zig    bootstrap helper imported by an x509-verify test
+    kernel_linux.zig / client_socket_policy.zig  imported by tls_certs.zig
 ```
 
-Synced from Onyx Server **0.7.0**. Relative imports stay mechanical so later
+Synced from Onyx Server **0.13.0** (`6c294c19`). Relative imports stay mechanical so later
 upstream merges are a directory copy.
 
 Relative imports match Onyx Server (`crypto` ↔ `proto` ↔ `substrate`), so

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Cross-platform OS primitives (CROSS-PLATFORM MANDATE, docs/dev/zig016-notes.md).
+//! Cross-platform OS primitives (CROSS-PLATFORM MANDATE, docs/development.md).
 //!
 //! Every OS-specific syscall the portable parts of the daemon need is funneled
 //! through this one comptime `switch (builtin.os.tag)`, so the rest of the tree
@@ -23,6 +23,16 @@ extern "advapi32" fn SystemFunction036(buffer: [*]u8, length: u32) callconv(.win
 
 // Windows wall clock (std's kernel32 binding lacks this); declare the extern.
 extern "kernel32" fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *std.os.windows.FILETIME) callconv(.winapi) void;
+extern "kernel32" fn GetEnvironmentVariableW(name: [*:0]const u16, value: [*]u16, size: u32) callconv(.winapi) u32;
+extern "kernel32" fn SetEnvironmentVariableW(name: [*:0]const u16, value: ?[*:0]const u16) callconv(.winapi) i32;
+
+/// A non-empty Windows process environment value enables a diagnostic flag.
+/// A one-code-unit buffer is enough: a longer value returns its required size.
+pub fn windowsEnvFlagSet(comptime name: []const u8) bool {
+    if (comptime os_tag != .windows) return false;
+    var value: [1]u16 = undefined;
+    return GetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral(name), &value, value.len) != 0;
+}
 
 /// Monotonic clock in milliseconds. Never wall-clock; safe for intervals and
 /// timeouts across suspend. Sourced per-target so no `std.os.linux` leaks into
@@ -51,6 +61,69 @@ pub fn monotonicMillis() i64 {
     }
 }
 
+/// Checked awake-domain interval clock. Its origin is shared across same-host
+/// exec, but no wall-time or elapsed-suspend guarantee is made.
+pub fn monotonicMillisChecked() ?i64 {
+    switch (os_tag) {
+        .linux => {
+            var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+            const ok = std.os.linux.errno(std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts)) == .SUCCESS;
+            const sec = std.math.cast(i64, ts.sec) orelse return null;
+            const nsec = std.math.cast(i64, ts.nsec) orelse return null;
+            return checkedMonotonicParts(ok, sec, nsec);
+        },
+        .windows => {
+            var freq: i64 = 0;
+            var count: i64 = 0;
+            // Zig's declarations return BOOL: zero is failure.
+            const freq_ok = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&freq).toBool();
+            const count_ok = std.os.windows.ntdll.RtlQueryPerformanceCounter(&count).toBool();
+            return checkedPerformanceMillis(freq_ok, count_ok, freq, count);
+        },
+        else => {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+            const ok = std.c.clock_gettime(std.posix.CLOCK.MONOTONIC, &ts) == 0;
+            const sec = std.math.cast(i64, ts.sec) orelse return null;
+            const nsec = std.math.cast(i64, ts.nsec) orelse return null;
+            return checkedMonotonicParts(ok, sec, nsec);
+        },
+    }
+}
+fn checkedMonotonicParts(ok: bool, sec: i64, nsec: i64) ?i64 {
+    if (!ok) return null;
+    return checkedUnixMillis(sec, nsec);
+}
+fn checkedPerformanceMillis(freq_ok: bool, count_ok: bool, freq: i64, count: i64) ?i64 {
+    if (!freq_ok or !count_ok or freq <= 0 or count < 0) return null;
+    const millis = @divTrunc(@as(i128, count) * 1000, @as(i128, freq));
+    if (millis > std.math.maxInt(i64)) return null;
+    return @intCast(millis);
+}
+
+test "checked monotonic clock rejects failed and invalid raw readings" {
+    const t = std.testing;
+    try t.expect(checkedMonotonicParts(false, 1, 0) == null);
+    try t.expect(checkedMonotonicParts(true, -1, 0) == null);
+    try t.expect(checkedMonotonicParts(true, 1, -1) == null);
+    try t.expect(checkedMonotonicParts(true, 1, 1_000_000_000) == null);
+    try t.expect(checkedMonotonicParts(true, std.math.maxInt(i64), 0) == null);
+    try t.expectEqual(@as(?i64, 1234), checkedMonotonicParts(true, 1, 234_999_999));
+    try t.expect(checkedPerformanceMillis(false, true, 1, 1) == null);
+    try t.expect(checkedPerformanceMillis(true, false, 1, 1) == null);
+    try t.expect(checkedPerformanceMillis(true, true, 0, 1) == null);
+    try t.expect(checkedPerformanceMillis(true, true, -1, 1) == null);
+    try t.expect(checkedPerformanceMillis(true, true, 1, -1) == null);
+    try t.expect(checkedPerformanceMillis(true, true, 1, std.math.maxInt(i64)) == null);
+    try t.expectEqual(@as(?i64, 1500), checkedPerformanceMillis(true, true, 2, 3));
+    const nack = @import("rtp_nack.zig");
+    var cache = nack.RetransmitBuffer.init(t.allocator, 1);
+    defer cache.deinit();
+    try cache.onSentAt(1, "frame", checkedMonotonicParts(false, 1, 0) orelse 0);
+    try t.expect(cache.lookupFresh(1, 100) == null);
+    try cache.onSentAt(2, "frame", 100);
+    try t.expect(cache.lookupFresh(2, checkedPerformanceMillis(true, false, 1, 100) orelse 0) == null);
+}
+
 fn tsToMillis(sec: i64, nsec: i64) i64 {
     return sec * 1000 + @divTrunc(nsec, 1_000_000);
 }
@@ -58,11 +131,17 @@ fn tsToMillis(sec: i64, nsec: i64) i64 {
 /// Wall-clock (Unix epoch) time in milliseconds. Use for timestamps a client
 /// sees (server-time tags, TIME, signon, ban set-at); NOT for intervals.
 pub fn realtimeMillis() i64 {
+    return realtimeMillisChecked() orelse 0;
+}
+
+/// Checked Unix time for credential issuance and validation. A failed clock
+/// read must not publish undefined timestamps or authenticate expired tokens.
+pub fn realtimeMillisChecked() ?i64 {
     switch (os_tag) {
         .linux => {
             var ts: std.os.linux.timespec = undefined;
-            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts);
-            return tsToMillis(@intCast(ts.sec), @intCast(ts.nsec));
+            if (std.os.linux.errno(std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts)) != .SUCCESS) return null;
+            return checkedUnixMillis(@intCast(ts.sec), @intCast(ts.nsec));
         },
         .windows => {
             // Windows FILETIME epoch is 1601; convert 100ns ticks to Unix ms.
@@ -70,14 +149,30 @@ pub fn realtimeMillis() i64 {
             GetSystemTimeAsFileTime(&ft);
             const ticks: u64 = (@as(u64, ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
             const unix_100ns: i128 = @as(i128, ticks) - 116_444_736_000_000_000;
-            return @intCast(@divTrunc(unix_100ns, 10_000));
+            const millis = @divTrunc(unix_100ns, 10_000);
+            if (millis < 0 or millis > std.math.maxInt(i64)) return null;
+            return @intCast(millis);
         },
         else => {
             var ts: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(std.posix.CLOCK.REALTIME, &ts);
-            return tsToMillis(@intCast(ts.sec), @intCast(ts.nsec));
+            if (std.c.clock_gettime(std.posix.CLOCK.REALTIME, &ts) != 0) return null;
+            return checkedUnixMillis(@intCast(ts.sec), @intCast(ts.nsec));
         },
     }
+}
+
+fn checkedUnixMillis(sec: i64, nsec: i64) ?i64 {
+    if (sec < 0 or nsec < 0 or nsec >= 1_000_000_000) return null;
+    const seconds_ms = std.math.mul(i64, sec, 1000) catch return null;
+    return std.math.add(i64, seconds_ms, @divTrunc(nsec, 1_000_000)) catch null;
+}
+
+test "credential clock rejects malformed and overflowing Unix timestamps" {
+    try std.testing.expectEqual(@as(?i64, 123456), checkedUnixMillis(123, 456_999_999));
+    try std.testing.expect(checkedUnixMillis(-1, 0) == null);
+    try std.testing.expect(checkedUnixMillis(1, -1) == null);
+    try std.testing.expect(checkedUnixMillis(1, 1_000_000_000) == null);
+    try std.testing.expect(checkedUnixMillis(std.math.maxInt(i64), 0) == null);
 }
 
 /// Process id, used for fork/snapshot detection in the RNG layer. Returns the
@@ -152,4 +247,19 @@ test "realtime clock is a plausible Unix-epoch millisecond value" {
     // After 2020-01-01 and before year ~2100.
     try std.testing.expect(ms > 1_577_836_800_000);
     try std.testing.expect(ms < 4_102_444_800_000);
+}
+
+test "Windows environment flag distinguishes absent, empty and non-empty values" {
+    if (comptime os_tag != .windows) return error.SkipZigTest;
+    const key = "ONYX_TEST_WINDOWS_ENV_FLAG_79ADDFAB";
+    const wide_key = std.unicode.utf8ToUtf16LeStringLiteral(key);
+    var previous: [1]u16 = undefined;
+    if (GetEnvironmentVariableW(wide_key, &previous, previous.len) != 0) return error.SkipZigTest;
+    defer _ = SetEnvironmentVariableW(wide_key, null);
+
+    try std.testing.expect(!windowsEnvFlagSet(key));
+    try std.testing.expect(SetEnvironmentVariableW(wide_key, std.unicode.utf8ToUtf16LeStringLiteral("enabled")) != 0);
+    try std.testing.expect(windowsEnvFlagSet(key));
+    try std.testing.expect(SetEnvironmentVariableW(wide_key, std.unicode.utf8ToUtf16LeStringLiteral("")) != 0);
+    try std.testing.expect(!windowsEnvFlagSet(key));
 }

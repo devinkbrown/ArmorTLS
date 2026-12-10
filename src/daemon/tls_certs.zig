@@ -7,18 +7,26 @@
 //! handshake needs, from one of two sources:
 //!   * **On-disk material** — when both `cert_path` and `key_path` are supplied,
 //!     the files are read and decoded. Each accepts either PEM (a
-//!     `-----BEGIN CERTIFICATE-----`, `-----BEGIN PRIVATE KEY-----`, or
-//!     `-----BEGIN RSA PRIVATE KEY-----` block) or raw DER, detected by sniffing
-//!     for the PEM armor. Private keys may be Ed25519 PKCS#8 or RSA PKCS#1/PKCS#8.
+//!     `-----BEGIN CERTIFICATE-----`, `-----BEGIN PRIVATE KEY-----`,
+//!     `-----BEGIN RSA PRIVATE KEY-----`, or `-----BEGIN EC PRIVATE KEY-----`
+//!     block) or raw DER, detected by sniffing for the PEM armor. Private keys
+//!     may be Ed25519 PKCS#8, ECDSA-P256 (SEC1 or PKCS#8), or RSA
+//!     PKCS#1/PKCS#8.
 //!   * **Self-signed bootstrap** — when no paths are given and TLS is enabled,
 //!     a fresh Ed25519 keypair is generated (seeded from the OS CSPRNG) and a
-//!     short-lived self-signed leaf is minted with `dns_name` as its subject.
+//!     self-signed leaf is minted with `dns_name` as its subject. It is
+//!     backdated one hour and valid for 365 days (`bootstrap_lifetime_s`). The
+//!     WebTransport bootstrap (`loadOrBootstrapWebTransport`) instead mints an
+//!     ECDSA-P256 leaf valid for 7 days (`webtransport_bootstrap_lifetime_s`).
 //!
-//! The returned `Loaded` shape mirrors `crypto/tls_server.Config`
-//! (`cert_chain` + an Ed25519 `signing_key`); the live listener is wired by
+//! The returned `Loaded` shape mirrors `crypto/tls_server.Config`: `cert_chain`
+//! plus exactly one of the Ed25519 `signing_key`, `ecdsa_p256_signing_key` or
+//! `rsa_signing_key`, tagged by `key_kind`. The live listener is wired by
 //! `main.zig`, which owns the handshake. The cert chain bytes are caller-owned —
 //! call `Loaded.deinit` to release them.
 const std = @import("std");
+const builtin = @import("builtin");
+const kernel_linux = @import("kernel_linux.zig");
 
 const pem = @import("../proto/pem.zig");
 const ed25519_pkcs8 = @import("../proto/ed25519_pkcs8.zig");
@@ -51,6 +59,7 @@ const max_file_bytes: usize = 256 * 1024;
 /// skew, valid for roughly one year.
 const bootstrap_backdate_s: i64 = 3600;
 const bootstrap_lifetime_s: i64 = 365 * 24 * 3600;
+const webtransport_bootstrap_lifetime_s: i64 = 7 * 24 * 3600;
 
 pub const Error = error{
     /// `cert_path` set without `key_path` (or vice versa).
@@ -59,13 +68,14 @@ pub const Error = error{
     NothingToLoad,
     /// A PEM cert file contained no CERTIFICATE block.
     NoCertificate,
-} ||
+} || kernel_linux.ReadError ||
     std.Io.Dir.ReadFileAllocError ||
     pem.Error ||
     ed25519_pkcs8.ParseError ||
     rsa_pkcs.ParseError ||
     ec_pkcs.ParseError ||
     x509_selfsign.Error ||
+    ecdsa_p256.DerError ||
     std.crypto.errors.IdentityElementError ||
     std.crypto.errors.NonCanonicalError ||
     std.crypto.errors.KeyMismatchError ||
@@ -134,6 +144,15 @@ pub fn loadOrBootstrap(allocator: std.mem.Allocator, io: std.Io, opts: Options) 
     }
     if (!opts.enabled) return error.NothingToLoad;
     return bootstrap(allocator, io, opts.dns_name);
+}
+
+/// Keep explicit disk material on the ordinary loader path. A pathless
+/// WebTransport listener instead needs a short-lived P-256 leaf for browser
+/// certificate-hash pinning, including the loopback IP used by local clients.
+pub fn loadOrBootstrapWebTransport(allocator: std.mem.Allocator, io: std.Io, opts: Options) Error!Loaded {
+    if (opts.cert_path != null or opts.key_path != null or !opts.enabled)
+        return loadOrBootstrap(allocator, io, opts);
+    return bootstrapWebTransport(allocator, io, opts.dns_name);
 }
 
 /// Read and decode an on-disk certificate + private key pair.
@@ -300,7 +319,7 @@ fn loadEc(der: []const u8) Error!LoadedKey {
     var scalar = try ec_pkcs.parseScalar(der);
     defer std.crypto.secureZero(u8, &scalar);
     const secret = ecdsa_p256.SecretKey.fromBytes(scalar) catch return error.UnsupportedAlgorithm;
-    const kp = ecdsa_p256.KeyPair.fromSecretKey(secret) catch return error.UnsupportedAlgorithm;
+    const kp = ecdsa_p256.keyPairFromSecretKey(secret) catch return error.UnsupportedAlgorithm;
     return .{ .key_kind = .ecdsa_p256, .ecdsa_p256_signing_key = kp };
 }
 
@@ -332,6 +351,28 @@ fn bootstrap(allocator: std.mem.Allocator, io: std.Io, dns_name: []const u8) Err
     return .{ .cert_chain = chain, .key_kind = .ed25519, .signing_key = key_pair };
 }
 
+fn bootstrapWebTransport(allocator: std.mem.Allocator, io: std.Io, dns_name: []const u8) Error!Loaded {
+    const key_pair = ecdsa_p256.generate(io);
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    var der_buf: [2048]u8 = undefined;
+    const der = try x509_selfsign.buildSelfSignedEcdsaP256(&der_buf, .{
+        .common_name = dns_name,
+        .not_before = now - bootstrap_backdate_s,
+        .not_after = now - bootstrap_backdate_s + webtransport_bootstrap_lifetime_s,
+        .serial = &bootstrap_serial,
+        .key_pair = key_pair,
+        .dns_names = &.{dns_name},
+        .ip_addresses = &.{&.{ 127, 0, 0, 1 }},
+        .is_ca = false,
+        .key_usage_digital_signature = true,
+    });
+    const owned = try allocator.dupe(u8, der);
+    errdefer allocator.free(owned);
+    const chain = try allocator.alloc([]const u8, 1);
+    chain[0] = owned;
+    return .{ .cert_chain = chain, .key_kind = .ecdsa_p256, .ecdsa_p256_signing_key = key_pair };
+}
+
 /// Resolved hardened-TLS-1.2 material: an ECDSA-P256 leaf chain + key. The 1.2
 /// engine signs ServerKeyExchange with ecdsa_secp256r1_sha256, so its leg always
 /// uses an ECDSA-P256 cert regardless of the (possibly Ed25519) 1.3 cert.
@@ -349,7 +390,7 @@ pub const Tls12 = struct {
 /// Mint a fresh ECDSA-P256 keypair + self-signed leaf for the hardened TLS 1.2
 /// leg of the listener (`dns_name` as CN/SAN; self-anchoring CA).
 pub fn bootstrapTls12(allocator: std.mem.Allocator, io: std.Io, dns_name: []const u8) !Tls12 {
-    const key = ecdsa_p256.KeyPair.generate(io);
+    const key = ecdsa_p256.generate(io);
     const now = std.Io.Clock.real.now(io).toSeconds();
     var der_buf: [2048]u8 = undefined;
     const der = try x509_selfsign.buildSelfSignedEcdsaP256(&der_buf, .{
@@ -380,6 +421,9 @@ fn isPem(bytes: []const u8) bool {
 /// Read a whole file into an owned buffer, bounded by `max_file_bytes`. Uses the
 /// Zig 0.16 `std.Io` layer so the caller controls the IO implementation.
 fn readFileOwned(allocator: std.mem.Allocator, io: std.Io, path: []const u8) Error![]u8 {
+    if (comptime builtin.os.tag == .linux) {
+        return kernel_linux.readFileResolved(allocator, path, max_file_bytes);
+    }
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_file_bytes));
 }
 
@@ -414,6 +458,61 @@ test "loadOrBootstrap: no paths mints a verifiable self-signed leaf for dns_name
         }
         try testing.expect(found);
     }
+}
+
+test "loadOrBootstrapWebTransport: pathless leaf is short-lived P-256 with DNS and loopback SANs" {
+    const x509_verify = @import("../crypto/x509_verify.zig");
+    const allocator = testing.allocator;
+    var loaded = try loadOrBootstrapWebTransport(allocator, testing.io, .{
+        .enabled = true,
+        .dns_name = "localhost",
+    });
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 1), loaded.cert_chain.len);
+    try testing.expectEqual(KeyKind.ecdsa_p256, loaded.key_kind);
+    try testing.expect(loaded.ecdsa_p256_signing_key != null);
+    try testing.expect(loaded.signing_key == null);
+
+    const cert = try x509.parse(loaded.cert_chain[0]);
+    try testing.expectEqual(webtransport_bootstrap_lifetime_s, cert.not_after.epoch_seconds - cert.not_before.epoch_seconds);
+    try testing.expectEqual(@as(usize, 1), cert.san_dns_count);
+    try testing.expectEqualStrings("localhost", cert.san_dns[0]);
+    try testing.expectEqual(@as(usize, 1), cert.san_ip_count);
+    try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, cert.san_ips[0].slice());
+    try testing.expect(!cert.basic_constraints_ca);
+    try testing.expect(cert.key_usage_present);
+    try testing.expect(cert.key_usage_digital_signature);
+    try testing.expect(!cert.key_usage_cert_sign);
+
+    const sec1 = loaded.ecdsa_p256_signing_key.?.public_key.toUncompressedSec1();
+    switch (try x509.extractPublicKey(cert.spki_der)) {
+        .ecdsa_p256 => |embedded| try testing.expectEqualSlices(u8, &sec1, embedded),
+        else => return error.TestUnexpectedResult,
+    }
+    const link = try x509_verify.linkInfo(loaded.cert_chain[0]);
+    try x509_verify.verifyCertSignature(link.tbs_der, link.signature_der, link.sig_alg_oid, link.sig_alg_params, link.spki_der);
+}
+
+test "loadEc: derives the key in constant time and fails closed on d >= n" {
+    // SEC1 ECPrivateKey: SEQUENCE { INTEGER 1, OCTET STRING d }.
+    const sec1 = struct {
+        fn der(d: [32]u8) [39]u8 {
+            return [_]u8{ 0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20 } ++ d;
+        }
+    };
+    // A valid scalar loads, and the public half matches std's derivation.
+    const d_ok: [32]u8 = @splat(0x11);
+    const ok = try loadEc(&sec1.der(d_ok));
+    const want = try ecdsa_p256.KeyPair.fromSecretKey(try ecdsa_p256.SecretKey.fromBytes(d_ok));
+    try testing.expectEqualSlices(u8, &want.public_key.toUncompressedSec1(), &ok.ecdsa_p256_signing_key.?.public_key.toUncompressedSec1());
+    // d = n + 1 is not a valid private key (SEC 1 v2 sec. 3.2.1: d in
+    // [1, n-1]). std's fromSecretKey accepted it ([n+1]G = G); the
+    // constant-time derivation rejects it.
+    var d_bad: [32]u8 = undefined;
+    std.mem.writeInt(u256, &d_bad, 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552, .big);
+    try testing.expectError(error.UnsupportedAlgorithm, loadEc(&sec1.der(d_bad)));
+    try testing.expectError(error.UnsupportedAlgorithm, loadEc(&sec1.der(@splat(0))));
 }
 
 test "loadOrBootstrap: bootstrap keypairs differ across calls" {

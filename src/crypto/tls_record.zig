@@ -48,18 +48,21 @@ const record_aead = struct {
     pub const AeadAlg = enum {
         chacha20_poly1305,
         aes256_gcm,
+        /// TLS_AES_128_GCM_SHA256, the default TLS 1.3 suite (16-byte key).
+        aes128_gcm,
 
-        fn Impl(comptime alg: AeadAlg) type {
+        fn Impl(comptime alg: @This()) type {
             return switch (alg) {
                 .chacha20_poly1305 => std.crypto.aead.chacha_poly.ChaCha20Poly1305,
                 .aes256_gcm => std.crypto.aead.aes_gcm.Aes256Gcm,
+                .aes128_gcm => std.crypto.aead.aes_gcm.Aes128Gcm,
             };
         }
     };
 
     pub const Nonce96 = [12]u8;
 
-    pub fn Aead(comptime alg: AeadAlg) type {
+    pub fn Aead(comptime alg: record_aead.AeadAlg) type {
         const Impl = alg.Impl();
         return struct {
             const Self = @This();
@@ -111,6 +114,11 @@ const record_aead = struct {
 
 pub const ContentType = tls.ContentType;
 pub const Nonce96 = aead.Nonce96;
+/// The record AEAD surface: `Aead(alg)` with `init`/`deinit`/`seal`/`open`.
+/// Production TLS 1.3 (`tls_server.zig`) seals and opens every protected
+/// record through `sealRecord` / `openRecord` with these types.
+pub const AeadAlg = aead.AeadAlg;
+pub const Aead = aead.Aead;
 
 pub const record_header_len = tls.record_header_len;
 pub const max_plaintext_len = tls.max_plaintext_len;
@@ -147,6 +155,19 @@ pub fn recordContentLimit12(peer_record_size_limit: usize) usize {
 /// the largest is 2^14+1 (TLSInnerPlaintext including the content-type byte).
 pub const record_size_limit_min: u16 = 64;
 pub const record_size_limit_max: u16 = max_plaintext_len + 1;
+pub const record_size_limit_max12: u16 = max_plaintext_len;
+
+/// Whole protected TLS 1.3 batch sizing and nonce preflight. The caller seals
+/// with a local sequence and publishes it only after complete wire custody.
+pub fn protectedBatchLayout(content_len: usize, peer_limit: usize, tag_len: usize, first_seq: u64) Error!struct { wire_len: usize, records: usize, next_seq: u64 } {
+    const limit = recordContentLimit(peer_limit);
+    const records = @max(1, content_len / limit + @intFromBool(content_len % limit != 0));
+    const count = std.math.cast(u64, records) orelse return error.SequenceExhausted;
+    if (first_seq > std.math.maxInt(u64) - count) return error.SequenceExhausted;
+    const overhead = std.math.mul(usize, records, record_header_len + 1 + tag_len) catch return error.RecordOverflow;
+    const wire_len = std.math.add(usize, content_len, overhead) catch return error.RecordOverflow;
+    return .{ .wire_len = wire_len, .records = records, .next_seq = first_seq + count };
+}
 
 /// RFC 8446 §5 / Appendix D.4: in "middlebox compatibility mode" a TLS 1.3 peer
 /// may interleave *unencrypted* change_cipher_spec records into the handshake,
@@ -171,12 +192,23 @@ pub fn isLegalCompatCcs(fragment: []const u8) bool {
 
 pub const Error = aead.Error || error{
     BadRecordHeader,
+    InvalidRecordSizeLimit,
     InvalidContentType,
     InvalidInnerPlaintext,
     OutputTooSmall,
     PlaintextTooLong,
     RecordOverflow,
+    /// The application-traffic sequence is `2^64 - 1`. Emitting it would make
+    /// the next increment wrap and reuse nonce 0 under the same key.
+    SequenceExhausted,
 };
+
+/// Refuse sequence `2^64 - 1`. Callers increment only after a successful seal
+/// or open, so the counter never wraps to nonce 0 under one traffic key.
+pub fn reserveAppSeq(seq: u64) Error!u64 {
+    if (seq == std.math.maxInt(u64)) return error.SequenceExhausted;
+    return seq;
+}
 
 pub const TLSCiphertext = struct {
     content_type: ContentType,
@@ -208,7 +240,7 @@ pub fn deriveNonce(write_iv: Nonce96, seq: u64) Nonce96 {
 /// TLS 1.3 AEAD additional_data is the serialized TLSCiphertext header.
 pub fn makeAdditionalData(encrypted_record_len: u16) [record_header_len]u8 {
     var aad: [record_header_len]u8 = undefined;
-    aad[0] = @intFromEnum(outer_content_type);
+    aad[0] = @backingInt(outer_content_type);
     std.mem.writeInt(u16, aad[1..3], legacy_record_version, .big);
     std.mem.writeInt(u16, aad[3..5], encrypted_record_len, .big);
     return aad;
@@ -241,12 +273,13 @@ pub fn encodeInnerPlaintext(
 ) Error![]u8 {
     if (!isInnerContentType(content_type)) return error.InvalidContentType;
     if (plaintext.len > max_plaintext_len) return error.PlaintextTooLong;
-    const inner_len = plaintext.len + 1 + padding_len;
-    if (inner_len > max_ciphertext_len) return error.RecordOverflow;
+    const content_len = std.math.add(usize, plaintext.len, 1) catch return error.RecordOverflow;
+    const inner_len = std.math.add(usize, content_len, padding_len) catch return error.RecordOverflow;
+    if (inner_len > record_size_limit_max) return error.RecordOverflow;
     if (out.len < inner_len) return error.OutputTooSmall;
 
     @memcpy(out[0..plaintext.len], plaintext);
-    out[plaintext.len] = @intFromEnum(content_type);
+    out[plaintext.len] = @backingInt(content_type);
     @memset(out[plaintext.len + 1 .. inner_len], 0);
     return out[0..inner_len];
 }
@@ -254,6 +287,7 @@ pub fn encodeInnerPlaintext(
 /// Strip TLS 1.3 zero padding with a full-length scan.
 pub fn decodeInnerPlaintext(inner: []u8) Error!OpenedPlaintext {
     if (inner.len == 0) return error.InvalidInnerPlaintext;
+    if (inner.len > record_size_limit_max) return error.RecordOverflow;
 
     var found: u8 = 0;
     var type_index: usize = 0;
@@ -292,8 +326,23 @@ pub fn sealRecord(
     inner_scratch: []u8,
     record_out: []u8,
 ) Error![]u8 {
-    const A = aead.Aead(alg);
     const inner = try encodeInnerPlaintext(content_type, plaintext, padding_len, inner_scratch);
+    return sealEncodedRecord(alg, cipher, write_iv, seq, inner, record_out);
+}
+
+/// Seal an already-encoded TLSInnerPlaintext (`encodeInnerPlaintext` output)
+/// into one TLSCiphertext in `record_out`: header/AAD, per-record nonce, AEAD,
+/// trailing tag. `sealRecord` and production `tls_server.zig` both reach the
+/// cipher only through here.
+pub fn sealEncodedRecord(
+    comptime alg: aead.AeadAlg,
+    cipher: *const aead.Aead(alg),
+    write_iv: Nonce96,
+    seq: u64,
+    inner: []const u8,
+    record_out: []u8,
+) Error![]u8 {
+    const A = aead.Aead(alg);
     const encrypted_len = inner.len + A.tag_length;
     if (encrypted_len > max_ciphertext_len) return error.RecordOverflow;
     if (record_out.len < record_header_len + encrypted_len) return error.OutputTooSmall;
@@ -317,8 +366,22 @@ pub fn openRecord(
     record: []const u8,
     plaintext_out: []u8,
 ) Error!OpenedPlaintext {
+    return openParsedRecord(alg, cipher, write_iv, seq, try parseCiphertext(record), plaintext_out);
+}
+
+/// Open one record already accepted by `parseCiphertext`: AEAD-verify under
+/// the per-record nonce and header AAD, then strip TLSInnerPlaintext padding.
+/// `openRecord` and production `tls_server.zig` both reach the cipher only
+/// through here. A record shorter than the tag is `error.BadRecordHeader`.
+pub fn openParsedRecord(
+    comptime alg: aead.AeadAlg,
+    cipher: *const aead.Aead(alg),
+    write_iv: Nonce96,
+    seq: u64,
+    parsed: TLSCiphertext,
+    plaintext_out: []u8,
+) Error!OpenedPlaintext {
     const A = aead.Aead(alg);
-    const parsed = try parseCiphertext(record);
     if (parsed.encrypted_record.len < A.tag_length) return error.BadRecordHeader;
     const ciphertext_len = parsed.encrypted_record.len - A.tag_length;
     if (plaintext_out.len < ciphertext_len) return error.OutputTooSmall;
@@ -371,7 +434,8 @@ test "seal/open round-trip" {
     const iv = hex("000102030405060708090a0b");
     const plaintext = "onyx tls record payload";
     const padding_len = 5;
-    const inner_len = plaintext.len + 1 + padding_len;
+    const content_len = std.math.add(usize, plaintext.len, 1) catch return error.RecordOverflow;
+    const inner_len = std.math.add(usize, content_len, padding_len) catch return error.RecordOverflow;
 
     const inner = try allocator.alloc(u8, inner_len);
     defer allocator.free(inner);
@@ -446,13 +510,132 @@ test "padding strip returns content before type byte" {
     var inner = try allocator.alloc(u8, 9);
     defer allocator.free(inner);
     @memcpy(inner[0..4], "ping");
-    inner[4] = @intFromEnum(ContentType.handshake);
+    inner[4] = @backingInt(ContentType.handshake);
     @memset(inner[5..], 0);
 
     const opened = try decodeInnerPlaintext(inner);
     try testing.expectEqual(ContentType.handshake, opened.content_type);
     try testing.expectEqualSlices(u8, "ping", opened.content);
     try testing.expectEqual(@as(usize, 4), opened.padding_len);
+}
+
+/// RFC 8448 section 3 ("Simple 1-RTT Handshake") protected records, all
+/// TLS_AES_128_GCM_SHA256. Shared with `tls_server.zig`'s production-path KAT.
+pub const Rfc8448Record = struct {
+    key: [16]u8,
+    iv: Nonce96,
+    seq: u64,
+    content_type: ContentType,
+    payload: []const u8,
+    record: []const u8,
+};
+
+const rfc8448_app_payload = hex("000102030405060708090a0b0c0d0e0f" ++
+    "101112131415161718191a1b1c1d1e1f" ++
+    "202122232425262728292a2b2c2d2e2f3031");
+
+pub const rfc8448_records = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk [_]Rfc8448Record{
+        // {client} send handshake record (Finished) under client handshake keys.
+        .{
+            .key = hex("dbfaa693d1762c5b666af5d950258d01"),
+            .iv = hex("5bd3c71b836e0b76bb73265f"),
+            .seq = 0,
+            .content_type = .handshake,
+            .payload = &hex("14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61"),
+            .record = &hex("1703030035" ++
+                "75ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f8" ++
+                "0338ac98fc46deb384bd1caeacab6867d726c40546"),
+        },
+        // {client} send application_data record (first client app record).
+        .{
+            .key = hex("17422dda596ed5d9acd890e3c63f5051"),
+            .iv = hex("5b78923dee08579033e523d9"),
+            .seq = 0,
+            .content_type = .application_data,
+            .payload = &rfc8448_app_payload,
+            .record = &hex("1703030043" ++
+                "a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5" ++
+                "b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae63aeebb2169" ++
+                "4915e4"),
+        },
+        // {server} send application_data record (after NewSessionTicket, seq 1).
+        .{
+            .key = hex("9f02283b6c9c07efc26bb9f2ac92e356"),
+            .iv = hex("cf782b88dd83549aadf1e984"),
+            .seq = 1,
+            .content_type = .application_data,
+            .payload = &rfc8448_app_payload,
+            .record = &hex("1703030043" ++
+                "2e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36e30efaf97d" ++
+                "90e6dffc602dcb501a59a8fcc49c4bf2e5f0a21c0047c2abf332540dd032e167" ++
+                "c2955d"),
+        },
+        // {client} send alert record (close_notify), seq 1.
+        .{
+            .key = hex("17422dda596ed5d9acd890e3c63f5051"),
+            .iv = hex("5b78923dee08579033e523d9"),
+            .seq = 1,
+            .content_type = .alert,
+            .payload = &hex("0100"),
+            .record = &hex("1703030013c9872760655666b74d7ff1153efd6db6d0b0e3"),
+        },
+        // {server} send alert record (close_notify), seq 2.
+        .{
+            .key = hex("9f02283b6c9c07efc26bb9f2ac92e356"),
+            .iv = hex("cf782b88dd83549aadf1e984"),
+            .seq = 2,
+            .content_type = .alert,
+            .payload = &hex("0100"),
+            .record = &hex("1703030013b58fd67166ebf599d24720cfbe7efa7a8864a9"),
+        },
+    };
+};
+
+test "RFC 8448 AES-128-GCM records: sealRecord is byte-exact and openRecord recovers the payload" {
+    const A = Aead(.aes128_gcm);
+    for (rfc8448_records) |v| {
+        var cipher = A.init(v.key);
+        defer cipher.deinit();
+        var inner: [64]u8 = undefined;
+        var out: [128]u8 = undefined;
+        const record = try sealRecord(.aes128_gcm, &cipher, v.iv, v.seq, v.content_type, v.payload, 0, &inner, &out);
+        try std.testing.expectEqualSlices(u8, v.record, record);
+
+        var opened_buf: [64]u8 = undefined;
+        const opened = try openRecord(.aes128_gcm, &cipher, v.iv, v.seq, v.record, &opened_buf);
+        try std.testing.expectEqual(v.content_type, opened.content_type);
+        try std.testing.expectEqualSlices(u8, v.payload, opened.content);
+        try std.testing.expectEqual(@as(usize, 0), opened.padding_len);
+
+        // Fail closed: the wrong sequence and a flipped tag bit never open.
+        try std.testing.expectError(error.AuthFailed, openRecord(.aes128_gcm, &cipher, v.iv, v.seq + 1, v.record, &opened_buf));
+        var tampered: [128]u8 = undefined;
+        @memcpy(tampered[0..v.record.len], v.record);
+        tampered[v.record.len - 1] ^= 0x01;
+        try std.testing.expectError(error.AuthFailed, openRecord(.aes128_gcm, &cipher, v.iv, v.seq, tampered[0..v.record.len], &opened_buf));
+    }
+}
+
+test "every record AEAD round-trips with padding and rejects a short record before open" {
+    inline for (.{ AeadAlg.aes128_gcm, AeadAlg.aes256_gcm, AeadAlg.chacha20_poly1305 }) |alg| {
+        const A = Aead(alg);
+        var cipher = A.init(@as(A.Key, @splat(0x5c)));
+        defer cipher.deinit();
+        const iv = hex("a0a1a2a3a4a5a6a7a8a9aaab");
+        var inner: [64]u8 = undefined;
+        var out: [96]u8 = undefined;
+        const record = try sealRecord(alg, &cipher, iv, 3, .handshake, "suite", 7, &inner, &out);
+        try std.testing.expectEqual(@as(usize, record_header_len + 5 + 1 + 7 + A.tag_length), record.len);
+        var opened_buf: [64]u8 = undefined;
+        const opened = try openRecord(alg, &cipher, iv, 3, record, &opened_buf);
+        try std.testing.expectEqualSlices(u8, "suite", opened.content);
+        try std.testing.expectEqual(@as(usize, 7), opened.padding_len);
+
+        const short = makeAdditionalData(A.tag_length - 1) ++ @as([A.tag_length - 1]u8, @splat(0));
+        try std.testing.expectError(error.BadRecordHeader, openRecord(alg, &cipher, iv, 3, &short, &opened_buf));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -483,7 +666,7 @@ test "exploit: record header declaring more than 2^14+256 is rejected" {
     // RFC 8446 §5.2 caps TLSCiphertext.length at 2^14+256. A peer declaring more
     // is trying to make us size a buffer from an unvalidated wire integer.
     var rec: [record_header_len]u8 = undefined;
-    rec[0] = @intFromEnum(outer_content_type);
+    rec[0] = @backingInt(outer_content_type);
     std.mem.writeInt(u16, rec[1..3], legacy_record_version, .big);
     std.mem.writeInt(u16, rec[3..5], max_ciphertext_len + 1, .big);
     try std.testing.expectError(error.RecordOverflow, parseCiphertext(&rec));
@@ -498,7 +681,7 @@ test "exploit: record length disagreeing with the delivered byte count is reject
     // hold (over-read attempt) and a length smaller (trailing-byte smuggling,
     // where the leftover would otherwise be silently dropped or reinterpreted).
     var over: [record_header_len + 4]u8 = undefined;
-    over[0] = @intFromEnum(outer_content_type);
+    over[0] = @backingInt(outer_content_type);
     std.mem.writeInt(u16, over[1..3], legacy_record_version, .big);
     std.mem.writeInt(u16, over[3..5], 64, .big); // claims 64, carries 4
     try std.testing.expectError(error.BadRecordHeader, parseCiphertext(&over));
@@ -533,7 +716,7 @@ test "exploit: record with a forged legacy version is rejected" {
     // peer varying it is probing for a version-dispatch path.
     for ([_]u16{ 0x0301, 0x0302, 0x0304, 0x0000, 0xFFFF }) |bad_version| {
         var rec: [record_header_len + 8]u8 = @splat(0);
-        rec[0] = @intFromEnum(outer_content_type);
+        rec[0] = @backingInt(outer_content_type);
         std.mem.writeInt(u16, rec[1..3], bad_version, .big);
         std.mem.writeInt(u16, rec[3..5], 8, .big);
         try std.testing.expectError(error.BadRecordHeader, parseCiphertext(&rec));
@@ -552,7 +735,7 @@ test "exploit: a record shorter than the AEAD tag is rejected before any open" {
     var body_len: usize = 0;
     while (body_len < A.tag_length) : (body_len += 1) {
         var rec: [record_header_len + 16]u8 = @splat(0);
-        rec[0] = @intFromEnum(outer_content_type);
+        rec[0] = @backingInt(outer_content_type);
         std.mem.writeInt(u16, rec[1..3], legacy_record_version, .big);
         std.mem.writeInt(u16, rec[3..5], @intCast(body_len), .big);
         try std.testing.expectError(
@@ -576,7 +759,7 @@ test "exploit: change_cipher_spec smuggled as an inner content type is rejected"
     // RFC 8446 §5.4: CCS is never a legal TLSInnerPlaintext type. A peer that
     // could smuggle one inside a protected record would reach the CCS-handling
     // path from within the encrypted stream.
-    var inner = [_]u8{ 'x', @intFromEnum(ContentType.change_cipher_spec) };
+    var inner = [_]u8{ 'x', @backingInt(ContentType.change_cipher_spec) };
     try std.testing.expectError(error.InvalidContentType, decodeInnerPlaintext(&inner));
 
     // ...and an inner type byte outside the enum entirely.
@@ -739,8 +922,8 @@ test "exploit: an inner plaintext whose content exceeds 2^14 is rejected after d
     const inner = try allocator.alloc(u8, max_plaintext_len + 8);
     defer allocator.free(inner);
     @memset(inner, 'B');
-    inner[inner.len - 1] = @intFromEnum(ContentType.application_data);
-    try testing.expectError(error.PlaintextTooLong, decodeInnerPlaintext(inner));
+    inner[inner.len - 1] = @backingInt(ContentType.application_data);
+    try testing.expectError(error.RecordOverflow, decodeInnerPlaintext(inner));
 }
 
 test "exploit: peer-advertised record_size_limit can never widen our records" {
@@ -760,4 +943,48 @@ test "exploit: peer-advertised record_size_limit can never widen our records" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+/// Fatal software alert bytes; transport callers own generation and draining.
+pub fn fatalAlertBytes(failure: anyerror) ?[2]u8 {
+    const description: u8 = switch (failure) {
+        error.OutOfMemory, error.BadState, error.NeedMore, error.TlsAlert => return null,
+        error.RecordAuthenticationFailed, error.AeadAuthFailed => 20,
+        error.RecordOverflow, error.CiphertextTooLong => 22,
+        error.InvalidRecordSizeLimit => 47,
+        // draft-ietf-tls-esni §6.1.4/§6.1.6: an ECH acceptance signal that is
+        // inconsistent with the handshake is illegal_parameter.
+        error.EchInconsistent, error.IllegalParameter => 47,
+        error.UnexpectedMessage => 10,
+        error.MissingExtension => 109,
+        error.NoApplicationProtocol => 120,
+        error.FinishedMismatch => 51,
+        error.ProtocolVersion => 70,
+        error.BadHandshake, error.BadRecord, error.BadRecordHeader => 50,
+        else => 40,
+    };
+    return .{ 2, description };
+}
+
+test "fatalAlertBytes maps ECH inconsistency to illegal_parameter and protocol-state errors to their RFC alerts" {
+    // draft-ietf-tls-esni §6.1.4 / §6.1.6: inconsistent ECH acceptance.
+    try std.testing.expectEqual([2]u8{ 2, 47 }, fatalAlertBytes(error.EchInconsistent).?);
+    try std.testing.expectEqual([2]u8{ 2, 47 }, fatalAlertBytes(error.IllegalParameter).?);
+    // RFC 8446 §6.2 codes.
+    try std.testing.expectEqual([2]u8{ 2, 10 }, fatalAlertBytes(error.UnexpectedMessage).?);
+    try std.testing.expectEqual([2]u8{ 2, 109 }, fatalAlertBytes(error.MissingExtension).?);
+    try std.testing.expectEqual([2]u8{ 2, 120 }, fatalAlertBytes(error.NoApplicationProtocol).?);
+    // Unchanged mappings.
+    try std.testing.expectEqual([2]u8{ 2, 50 }, fatalAlertBytes(error.BadHandshake).?);
+    try std.testing.expect(fatalAlertBytes(error.TlsAlert) == null);
+}
+
+test "TLS record limit: full inner global maximum includes padding and overflow-safe sizing" {
+    var inner: [record_size_limit_max + 1]u8 = @splat(0);
+    inner[0] = @backingInt(ContentType.application_data);
+    const exact = try decodeInnerPlaintext(inner[0..record_size_limit_max]);
+    try std.testing.expectEqual(@as(usize, 0), exact.content.len);
+    try std.testing.expectEqual(@as(usize, record_size_limit_max - 1), exact.padding_len);
+    try std.testing.expectError(error.RecordOverflow, decodeInnerPlaintext(&inner));
+    try std.testing.expectError(error.RecordOverflow, encodeInnerPlaintext(.application_data, "x", std.math.maxInt(usize), &inner));
 }

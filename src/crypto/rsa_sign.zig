@@ -14,8 +14,16 @@
 //! multiply, reduction, inverse, and exponentiation routines remain
 //! variable-time; blinding is the primary defense against remote timing leakage
 //! from secret-exponent private operations.
+//!
+//! Fault posture: every private operation (CRT and non-CRT) is re-verified
+//! before the signature leaves this module. The unblinded signature `s` is
+//! raised to the public exponent and compared with the encoded representative;
+//! on mismatch the output buffer is wiped and `error.SignatureFault` is
+//! returned. This closes the Bellcore/Lenstra attack in which a single induced
+//! fault in one CRT branch yields gcd(s^e - m, n) = p or q.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const crypto_random = @import("random.zig");
 const rsa_verify = @import("rsa_verify.zig");
 
@@ -29,7 +37,22 @@ pub const Error = rsa_verify.Error || crypto_random.Error || error{
     /// The digest/salt/message representative is invalid for the requested
     /// signature scheme and key size.
     InvalidInput,
+    /// The private operation produced a signature that does not verify under
+    /// the public key (s^e mod n != m). Either the key material is
+    /// inconsistent or a computational fault occurred; the faulty signature is
+    /// never released because it could leak a prime factor.
+    SignatureFault,
 };
+
+/// Test-only fault injection point for the private operation. Production
+/// builds compile this to `void`, so no fault can be injected outside tests.
+const FaultInjection = enum { none, crt_m1, crt_m2, non_crt };
+threadlocal var test_fault: if (builtin.is_test) FaultInjection else void =
+    if (builtin.is_test) .none else {};
+
+fn injectedFault() FaultInjection {
+    return if (builtin.is_test) test_fault else .none;
+}
 
 /// Big-endian RSA private key material.
 ///
@@ -148,6 +171,7 @@ fn privateOp(priv: PrivateKey, representative: []const u8, out: []u8) Error![]co
     if (m_big.cmp(&n_big) != .lt) return error.InvalidInput;
 
     var rinv = Big{};
+    defer wipeBig(&rinv);
     var blinded: [rsa_verify.max_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &blinded);
     try blindRepresentative(priv, &n_big, &m_big, blinded[0..k], &rinv);
@@ -156,10 +180,30 @@ fn privateOp(priv: PrivateKey, representative: []const u8, out: []u8) Error![]co
     defer std.crypto.secureZero(u8, &blinded_sig);
     try privateOpRaw(priv, blinded[0..k], blinded_sig[0..k]);
 
-    const s_prime = try Big.fromBytesBE(blinded_sig[0..k]);
+    var s_prime = try Big.fromBytesBE(blinded_sig[0..k]);
+    defer wipeBig(&s_prime);
     var unblinded = s_prime.mul(&rinv);
+    defer wipeBig(&unblinded);
     unblinded = unblinded.mod(&n_big);
     unblinded.toBytesBE(out[0..k]);
+
+    // Bellcore/Lenstra fault check: recompute s^e mod n with the public
+    // exponent and refuse to release s unless it maps back to the exact
+    // representative. Covers CRT and non-CRT paths and the unblinding step.
+    var check: [rsa_verify.max_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &check);
+    modExpMont(out[0..k], priv.e, priv.n, check[0..k]) catch |err| {
+        std.crypto.secureZero(u8, out[0..k]);
+        return err;
+    };
+    const check_big = Big.fromBytesBE(check[0..k]) catch |err| {
+        std.crypto.secureZero(u8, out[0..k]);
+        return err;
+    };
+    if (check_big.cmp(&m_big) != .eq) {
+        std.crypto.secureZero(u8, out[0..k]);
+        return error.SignatureFault;
+    }
     return out[0..k];
 }
 
@@ -170,7 +214,8 @@ fn privateOpRaw(priv: PrivateKey, representative: []const u8, out: []u8) Error!v
     if (hasCrt(priv)) {
         try privateOpCrt(priv, representative, out[0..k]);
     } else {
-        try modExpMont(representative, priv.d, priv.n, out[0..k]);
+        try modExpMontCt(representative, priv.d, priv.n, out[0..k]);
+        if (injectedFault() == .non_crt) out[k - 1] ^= 0x01;
     }
 }
 
@@ -186,18 +231,22 @@ fn blindRepresentative(priv: PrivateKey, n: *const Big, m: *const Big, out: []u8
         defer std.crypto.secureZero(u8, &r_bytes);
         try randomBlindingBase(n, r_bytes[0..k]);
 
-        const r = try Big.fromBytesBE(r_bytes[0..k]);
-        const rinv = modInverseOdd(&r, n) catch |err| switch (err) {
+        var r = try Big.fromBytesBE(r_bytes[0..k]);
+        defer wipeBig(&r);
+        var rinv = modInverseOdd(&r, n) catch |err| switch (err) {
             error.InvalidInput => continue,
             else => |e| return e,
         };
+        errdefer wipeBig(&rinv);
 
         var r_to_e: [rsa_verify.max_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &r_to_e);
         try modExpMont(r_bytes[0..k], priv.e, priv.n, r_to_e[0..k]);
 
-        const re_big = try Big.fromBytesBE(r_to_e[0..k]);
+        var re_big = try Big.fromBytesBE(r_to_e[0..k]);
+        defer wipeBig(&re_big);
         var blinded = m.mul(&re_big);
+        defer wipeBig(&blinded);
         blinded = blinded.mod(n);
         blinded.toBytesBE(out);
         rinv_out.* = rinv;
@@ -248,10 +297,14 @@ fn modInverseOdd(a: *const Big, modulus: *const Big) Error!Big {
 
     const one = oneBig();
     var u = a.mod(modulus);
+    defer wipeBig(&u);
     if (u.isZero()) return error.InvalidInput;
     var v = modulus.*;
+    defer wipeBig(&v);
     var x1 = one;
+    defer wipeBig(&x1);
     var x2 = Big{};
+    defer wipeBig(&x2);
 
     while (u.cmp(&one) != .eq and v.cmp(&one) != .eq) {
         if (u.isZero() or v.isZero()) return error.InvalidInput;
@@ -332,28 +385,334 @@ fn privateOpCrt(priv: PrivateKey, representative: []const u8, out: []u8) Error!v
     const qinv = priv.qinv.?;
 
     var m1_bytes: [rsa_verify.max_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &m1_bytes);
     var m2_bytes: [rsa_verify.max_bytes]u8 = undefined;
-    try modExpMont(representative, dp, p, m1_bytes[0..p.len]);
-    try modExpMont(representative, dq, q, m2_bytes[0..q.len]);
+    defer std.crypto.secureZero(u8, &m2_bytes);
+    try modExpMontCt(representative, dp, p, m1_bytes[0..p.len]);
+    try modExpMontCt(representative, dq, q, m2_bytes[0..q.len]);
+    switch (injectedFault()) {
+        .crt_m1 => m1_bytes[p.len - 1] ^= 0x01,
+        .crt_m2 => m2_bytes[q.len - 1] ^= 0x01,
+        else => {},
+    }
 
-    const p_big = try Big.fromBytesBE(p);
-    const q_big = try Big.fromBytesBE(q);
-    const qinv_big = try Big.fromBytesBE(qinv);
-    const m1 = try Big.fromBytesBE(m1_bytes[0..p.len]);
-    const m2 = try Big.fromBytesBE(m2_bytes[0..q.len]);
+    var p_big = try Big.fromBytesBE(p);
+    defer wipeBig(&p_big);
+    var q_big = try Big.fromBytesBE(q);
+    defer wipeBig(&q_big);
+    var qinv_big = try Big.fromBytesBE(qinv);
+    defer wipeBig(&qinv_big);
+    var m1 = try Big.fromBytesBE(m1_bytes[0..p.len]);
+    defer wipeBig(&m1);
+    var m2 = try Big.fromBytesBE(m2_bytes[0..q.len]);
+    defer wipeBig(&m2);
 
-    var m2_mod_p = m2.mod(&p_big);
-    var diff = m1;
-    if (diff.cmp(&m2_mod_p) == .lt) diff = try addBig(&diff, &p_big);
-    diff.subAssign(&m2_mod_p);
+    if (p_big.isZero() or (p_big.limbs[0] & 1) == 0) return error.InvalidKey;
+    const mp = p_big.len;
+    if (mp * 2 + 1 > rsa_verify.max_limbs or qinv_big.len > mp or m1.len > mp or m2.len > 2 * mp) return error.TooLarge;
+    const p0_inv = montgomeryN0Inv(p_big.limbs[0]);
+    var p_r2 = montR2Mod(&p_big, mp);
+    defer wipeBig(&p_r2);
+    var one = Big{ .len = 1 };
+    one.limbs[0] = 1;
 
-    var h = qinv_big.mul(&diff);
-    h = h.mod(&p_big);
+    var m2_mod_p_r = ctReduceWideToMontR(&m2, &p_r2, &p_big, p0_inv, mp);
+    defer wipeBig(&m2_mod_p_r);
+    var m2_mod_p = montMulCt(&m2_mod_p_r, &one, &p_big, p0_inv, mp);
+    defer wipeBig(&m2_mod_p);
+    var diff = ctSubMod(&m1, &m2_mod_p, &p_big, mp);
+    defer wipeBig(&diff);
+
+    var qinv_r = montMulCt(&qinv_big, &p_r2, &p_big, p0_inv, mp);
+    defer wipeBig(&qinv_r);
+    var h = montMulCt(&qinv_r, &diff, &p_big, p0_inv, mp);
+    defer wipeBig(&h);
+    h.normalize();
     var qh = q_big.mul(&h);
-    const result = try addBig(&qh, &m2);
+    defer wipeBig(&qh);
+    var result = try addBig(&qh, &m2);
+    defer wipeBig(&result);
 
     const n_big = try Big.fromBytesBE(priv.n);
     if (result.cmp(&n_big) != .lt) return error.InvalidKey;
+    result.toBytesBE(out);
+}
+
+fn wipeBig(b: *Big) void {
+    std.crypto.secureZero(u8, std.mem.asBytes(b));
+}
+
+inline fn ctValueBarrier(x: u64) u64 {
+    if (@inComptime()) return x;
+    if (builtin.zig_backend != .stage2_llvm) return x;
+    switch (builtin.cpu.arch) {
+        .x86_64, .x86, .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb, .riscv64, .riscv32 => {
+            return asm (""
+                : [ret] "=r" (-> u64),
+                : [x] "0" (x),
+            );
+        },
+        else => return x,
+    }
+}
+
+inline fn ctMask(bit: u64) u64 {
+    return 0 -% ctValueBarrier(bit);
+}
+
+inline fn ctSelectU64(mask: u64, if_set: u64, if_clear: u64) u64 {
+    return (if_set & mask) | (if_clear & ~mask);
+}
+
+fn ctCondSwapBig(mask: u64, a: *Big, b: *Big, m: usize) void {
+    var i: usize = 0;
+    while (i < m) : (i += 1) {
+        const diff = (a.limbs[i] ^ b.limbs[i]) & mask;
+        a.limbs[i] ^= diff;
+        b.limbs[i] ^= diff;
+    }
+}
+
+fn montMulCt(a: *const Big, b: *const Big, n: *const Big, n0_inv: u64, m: usize) Big {
+    var t = Big{};
+    defer wipeBig(&t);
+    var j: usize = 0;
+    while (j < m) : (j += 1) {
+        const bj = b.limbs[j];
+        var carry: u64 = 0;
+        var i: usize = 0;
+        while (i < m) : (i += 1) {
+            const w = @as(u128, a.limbs[i]) * @as(u128, bj) + t.limbs[i + j] + carry;
+            t.limbs[i + j] = @truncate(w);
+            carry = @intCast(w >> 64);
+        }
+        t.limbs[m + j] = carry;
+    }
+
+    var i: usize = 0;
+    while (i < m) : (i += 1) {
+        const u = t.limbs[i] *% n0_inv;
+        var carry: u64 = 0;
+        var k: usize = 0;
+        while (k < m) : (k += 1) {
+            const idx = i + k;
+            const w = @as(u128, u) * @as(u128, n.limbs[k]) + t.limbs[idx] + carry;
+            t.limbs[idx] = @truncate(w);
+            carry = @intCast(w >> 64);
+        }
+        var idx = i + m;
+        var c: u64 = carry;
+        while (idx <= 2 * m) : (idx += 1) {
+            const w = @as(u128, t.limbs[idx]) + c;
+            t.limbs[idx] = @truncate(w);
+            c = @intCast(w >> 64);
+        }
+    }
+
+    var diff: [rsa_verify.max_limbs]u64 = @splat(0);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&diff));
+    var borrow: u64 = 0;
+    var k: usize = 0;
+    while (k <= m) : (k += 1) {
+        const ak = t.limbs[m + k];
+        const nk = if (k < m) n.limbs[k] else 0;
+        const d: u128 = @as(u128, ak) -% @as(u128, nk) -% @as(u128, borrow);
+        diff[k] = @truncate(d);
+        borrow = @intCast(d >> 127);
+    }
+
+    const keep_sub = ctMask(borrow ^ 1);
+    var out = Big{};
+    out.len = m;
+    k = 0;
+    while (k < m) : (k += 1) {
+        out.limbs[k] = ctSelectU64(keep_sub, diff[k], t.limbs[m + k]);
+    }
+    return out;
+}
+
+/// Constant-time doubling modulo `n` over fixed `m` limbs (`val < n`).
+fn ctDoubleMod(val: *Big, n: *const Big, m: usize) void {
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i < m) : (i += 1) {
+        const w = val.limbs[i];
+        val.limbs[i] = (w << 1) | carry;
+        carry = w >> 63;
+    }
+    var diff: [rsa_verify.max_limbs]u64 = @splat(0);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&diff));
+    var borrow: u64 = 0;
+    i = 0;
+    while (i < m) : (i += 1) {
+        const d: u128 = @as(u128, val.limbs[i]) -% @as(u128, n.limbs[i]) -% @as(u128, borrow);
+        diff[i] = @truncate(d);
+        borrow = @intCast(d >> 127);
+    }
+    const extra_borrow: u64 = @intFromBool(carry < borrow);
+    const keep_sub = ctMask(extra_borrow ^ 1);
+    i = 0;
+    while (i < m) : (i += 1) {
+        val.limbs[i] = ctSelectU64(keep_sub, diff[i], val.limbs[i]);
+    }
+    val.len = m;
+}
+
+/// Constant-time `(a + b) mod n` over fixed `m` limbs (`a, b < n`).
+fn ctAddMod(a: *const Big, b: *const Big, n: *const Big, m: usize) Big {
+    var sum: [rsa_verify.max_limbs]u64 = @splat(0);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&sum));
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i < m) : (i += 1) {
+        const w: u128 = @as(u128, a.limbs[i]) + @as(u128, b.limbs[i]) + carry;
+        sum[i] = @truncate(w);
+        carry = @intCast(w >> 64);
+    }
+    var diff: [rsa_verify.max_limbs]u64 = @splat(0);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&diff));
+    var borrow: u64 = 0;
+    i = 0;
+    while (i < m) : (i += 1) {
+        const d: u128 = @as(u128, sum[i]) -% @as(u128, n.limbs[i]) -% @as(u128, borrow);
+        diff[i] = @truncate(d);
+        borrow = @intCast(d >> 127);
+    }
+    const extra_borrow: u64 = @intFromBool(carry < borrow);
+    const keep_sub = ctMask(extra_borrow ^ 1);
+    var out = Big{ .len = m };
+    i = 0;
+    while (i < m) : (i += 1) {
+        out.limbs[i] = ctSelectU64(keep_sub, diff[i], sum[i]);
+    }
+    return out;
+}
+
+/// Constant-time `(a - b) mod n` over fixed `m` limbs (`a, b < n`).
+fn ctSubMod(a: *const Big, b: *const Big, n: *const Big, m: usize) Big {
+    var diff: [rsa_verify.max_limbs]u64 = @splat(0);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&diff));
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while (i < m) : (i += 1) {
+        const d: u128 = @as(u128, a.limbs[i]) -% @as(u128, b.limbs[i]) -% @as(u128, borrow);
+        diff[i] = @truncate(d);
+        borrow = @intCast(d >> 127);
+    }
+    var fixed: [rsa_verify.max_limbs]u64 = @splat(0);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&fixed));
+    var carry: u64 = 0;
+    i = 0;
+    while (i < m) : (i += 1) {
+        const w: u128 = @as(u128, diff[i]) + @as(u128, n.limbs[i]) + carry;
+        fixed[i] = @truncate(w);
+        carry = @intCast(w >> 64);
+    }
+    const need_add = ctMask(borrow);
+    var out = Big{ .len = m };
+    i = 0;
+    while (i < m) : (i += 1) {
+        out.limbs[i] = ctSelectU64(need_add, fixed[i], diff[i]);
+    }
+    return out;
+}
+
+/// Constant-time computation of `R = 2^(64*m) mod n` (`n > 1` odd, `m = n.len`).
+fn montRMod(n: *const Big, m: usize) Big {
+    var r = Big{ .len = m };
+    r.limbs[0] = 1;
+    var bit: usize = 0;
+    const total_bits = m * 64;
+    while (bit < total_bits) : (bit += 1) {
+        ctDoubleMod(&r, n, m);
+    }
+    return r;
+}
+
+/// Constant-time computation of `R^2 = 2^(128*m) mod n` (`n > 1` odd, `m = n.len`).
+fn montR2Mod(n: *const Big, m: usize) Big {
+    var r2 = montRMod(n, m);
+    var bit: usize = 0;
+    const total_bits = m * 64;
+    while (bit < total_bits) : (bit += 1) {
+        ctDoubleMod(&r2, n, m);
+    }
+    return r2;
+}
+
+/// Constant-time conversion of `x` (`x.len <= 2*m`) to `x * R mod n`.
+fn ctReduceWideToMontR(x: *const Big, r2: *const Big, n: *const Big, n0_inv: u64, m: usize) Big {
+    var lo = Big{ .len = m };
+    defer wipeBig(&lo);
+    var hi = Big{ .len = m };
+    defer wipeBig(&hi);
+    for (0..m) |i| {
+        lo.limbs[i] = x.limbs[i];
+        hi.limbs[i] = x.limbs[m + i];
+    }
+    var term0 = montMulCt(&lo, r2, n, n0_inv, m);
+    defer wipeBig(&term0);
+    var term1 = montMulCt(&hi, r2, n, n0_inv, m);
+    defer wipeBig(&term1);
+    var term1_r = montMulCt(&term1, r2, n, n0_inv, m);
+    defer wipeBig(&term1_r);
+    return ctAddMod(&term0, &term1_r, n, m);
+}
+
+/// Constant-time Montgomery ladder over fixed `@max(mod_be.len, exp_be.len) * 8` bits
+/// for secret-exponent RSA private operations (`d`, `dp`, `dq`).
+fn modExpMontCt(base_be: []const u8, exp_be: []const u8, mod_be: []const u8, out: []u8) Error!void {
+    var n = try Big.fromBytesBE(mod_be);
+    defer wipeBig(&n);
+    if (n.isZero() or n.limbs[0] & 1 == 0) return error.InvalidKey;
+    const one = oneBig();
+    if (n.cmp(&one) != .gt) return error.InvalidKey;
+    if (n.len * 2 + 1 > rsa_verify.max_limbs) return error.TooLarge;
+
+    var exp = try Big.fromBytesBE(exp_be);
+    defer wipeBig(&exp);
+    var base = try Big.fromBytesBE(base_be);
+    defer wipeBig(&base);
+    const m = n.len;
+    if (base.len > m * 2) return error.TooLarge;
+
+    const n0_inv = montgomeryN0Inv(n.limbs[0]);
+    var r = montRMod(&n, m);
+    defer wipeBig(&r);
+    var r2 = r;
+    defer wipeBig(&r2);
+    var dbl_i: usize = 0;
+    while (dbl_i < m * 64) : (dbl_i += 1) {
+        ctDoubleMod(&r2, &n, m);
+    }
+
+    var r0 = r;
+    defer wipeBig(&r0);
+    var r1 = ctReduceWideToMontR(&base, &r2, &n, n0_inv, m);
+    defer wipeBig(&r1);
+
+    const total_bits = @max(mod_be.len, exp_be.len) * 8;
+    var bit_pos: usize = total_bits;
+    while (bit_pos > 0) {
+        bit_pos -= 1;
+        const limb_idx = bit_pos / 64;
+        const exp_limb = if (limb_idx < rsa_verify.max_limbs) exp.limbs[limb_idx] else 0;
+        const bit: u64 = (exp_limb >> @intCast(bit_pos % 64)) & 1;
+        const swap_mask = ctMask(bit);
+
+        ctCondSwapBig(swap_mask, &r0, &r1, m);
+        var prod = montMulCt(&r0, &r1, &n, n0_inv, m);
+        defer wipeBig(&prod);
+        var sq = montMulCt(&r0, &r0, &n, n0_inv, m);
+        defer wipeBig(&sq);
+        r1 = prod;
+        r0 = sq;
+        ctCondSwapBig(swap_mask, &r0, &r1, m);
+    }
+
+    var result = montMulCt(&r0, &one, &n, n0_inv, m);
+    defer wipeBig(&result);
+    result.len = m;
     result.toBytesBE(out);
 }
 
@@ -604,19 +963,52 @@ test "signPss with a real RSA-2048 key and fixed salt verifies and rejects tampe
 
 test "blinded PKCS1 signing verifies across many random blinding bases and stays deterministic" {
     const digest = hexToBytes("24ddade2122077b86a4ea8ed269ec44c16e3c7105d30c28c3a7060bc718f89a5");
-    const priv = PrivateKey{ .n = &m2281_n, .e = &m2281_ed, .d = &m2281_ed };
+    const priv = testPrivateKey();
     const pub_key = rsa_verify.PublicKey{ .n = priv.n, .e = priv.e };
 
     var first: [rsa_verify.max_bytes]u8 = undefined;
     const first_sig = try signPkcs1v15(priv, .sha256, &digest, &first);
     try testing.expect(rsa_verify.verifyPkcs1v15(pub_key, .sha256, &digest, first_sig));
 
-    var i: usize = 0;
-    while (i < 25) : (i += 1) {
-        var sig: [rsa_verify.max_bytes]u8 = undefined;
-        const got = try signPkcs1v15(priv, .sha256, &digest, &sig);
-        try testing.expect(rsa_verify.verifyPkcs1v15(pub_key, .sha256, &digest, got));
-        try testing.expectEqualSlices(u8, first_sig, got);
+    const Work = struct {
+        const worker_count = 4;
+        const Job = struct {
+            signature: [rsa_verify.max_bytes]u8 = undefined,
+            result: Error!usize = error.InvalidInput,
+            verified: bool = false,
+        };
+
+        fn run(jobs: *[25]Job, worker: usize, message_digest: []const u8) void {
+            const key = testPrivateKey();
+            const public = rsa_verify.PublicKey{ .n = key.n, .e = key.e };
+            var index = worker;
+            while (index < jobs.len) : (index += worker_count) {
+                const job = &jobs[index];
+                const got = signPkcs1v15(key, .sha256, message_digest, &job.signature) catch |err| {
+                    job.result = err;
+                    continue;
+                };
+                job.verified = rsa_verify.verifyPkcs1v15(public, .sha256, message_digest, got);
+                job.result = got.len;
+            }
+        }
+    };
+    // Preserve all 26 independently blinded signatures and comparisons. Only
+    // this arithmetic-only case uses workers: each owns disjoint stack-backed
+    // results, OS entropy has no shared DRBG, and assertions stay on this thread.
+    var jobs: [25]Work.Job = @splat(.{});
+    {
+        var threads: [Work.worker_count]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
+        while (spawned < threads.len) : (spawned += 1) {
+            threads[spawned] = try std.Thread.spawn(.{}, Work.run, .{ &jobs, spawned, &digest });
+        }
+    }
+    for (&jobs) |*job| {
+        const len = try job.result;
+        try testing.expect(job.verified);
+        try testing.expectEqualSlices(u8, first_sig, job.signature[0..len]);
     }
 }
 
@@ -691,4 +1083,64 @@ test "modular inverse returns rinv where r * rinv mod n is one" {
         product = product.mod(&n);
         try testing.expectEqual(std.math.Order.eq, product.cmp(&one));
     }
+}
+
+fn expectFaultRefused(priv: PrivateKey, fault: FaultInjection) !void {
+    const digest = hexToBytes("24ddade2122077b86a4ea8ed269ec44c16e3c7105d30c28c3a7060bc718f89a5");
+    const salt: [32]u8 = @splat(0x5a);
+    test_fault = fault;
+    defer test_fault = .none;
+
+    var sig: [rsa_verify.max_bytes]u8 = @splat(0xee);
+    try testing.expectError(error.SignatureFault, signPkcs1v15(priv, .sha256, &digest, &sig));
+    // The faulty signature must not leak through the output buffer.
+    for (sig[0..priv.n.len]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+
+    @memset(&sig, 0xee);
+    try testing.expectError(error.SignatureFault, signPss(priv, .sha256, &digest, &salt, &sig));
+    for (sig[0..priv.n.len]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+}
+
+test "A3: CRT fault in m1 or m2 is detected and the signature is withheld" {
+    const priv = testPrivateKey();
+    try expectFaultRefused(priv, .crt_m1);
+    try expectFaultRefused(priv, .crt_m2);
+
+    // Without an injected fault the same key still signs and verifies.
+    const digest = hexToBytes("24ddade2122077b86a4ea8ed269ec44c16e3c7105d30c28c3a7060bc718f89a5");
+    var sig: [rsa_verify.max_bytes]u8 = undefined;
+    const got = try signPkcs1v15(priv, .sha256, &digest, &sig);
+    try testing.expect(rsa_verify.verifyPkcs1v15(.{ .n = priv.n, .e = priv.e }, .sha256, &digest, got));
+}
+
+test "A3: non-CRT private-op fault is detected and the signature is withheld" {
+    const priv = testPrivateKey();
+    const non_crt = PrivateKey{ .n = priv.n, .e = priv.e, .d = priv.d };
+    try expectFaultRefused(non_crt, .non_crt);
+}
+
+test "A3: inconsistent CRT parameters are refused instead of signed" {
+    // A wrong dp is indistinguishable from a persistent fault in the m1 branch;
+    // without the check the signer would emit a factor-leaking signature.
+    var bad_dp = rsa_dp;
+    bad_dp[bad_dp.len - 1] ^= 0x02;
+    var priv = testPrivateKey();
+    priv.dp = &bad_dp;
+    const digest = hexToBytes("24ddade2122077b86a4ea8ed269ec44c16e3c7105d30c28c3a7060bc718f89a5");
+    var sig: [rsa_verify.max_bytes]u8 = undefined;
+    try testing.expectError(error.SignatureFault, signPkcs1v15(priv, .sha256, &digest, &sig));
+}
+
+test "non-CRT signing uses constant-time ladder and agrees with CRT signing" {
+    const digest = hexToBytes("24ddade2122077b86a4ea8ed269ec44c16e3c7105d30c28c3a7060bc718f89a5");
+    const crt_priv = testPrivateKey();
+    const non_crt_priv = PrivateKey{ .n = crt_priv.n, .e = crt_priv.e, .d = crt_priv.d };
+    const pub_key = rsa_verify.PublicKey{ .n = crt_priv.n, .e = crt_priv.e };
+
+    var sig_crt: [rsa_verify.max_bytes]u8 = undefined;
+    var sig_non_crt: [rsa_verify.max_bytes]u8 = undefined;
+    const a = try signPkcs1v15(crt_priv, .sha256, &digest, &sig_crt);
+    const b = try signPkcs1v15(non_crt_priv, .sha256, &digest, &sig_non_crt);
+    try testing.expectEqualSlices(u8, a, b);
+    try testing.expect(rsa_verify.verifyPkcs1v15(pub_key, .sha256, &digest, b));
 }

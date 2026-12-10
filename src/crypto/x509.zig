@@ -113,7 +113,111 @@ pub const IpAddress = struct {
     pub fn slice(self: *const IpAddress) []const u8 {
         return self.bytes[0..self.len];
     }
+
+    /// Octet form of an IPv4 or IPv6 literal. Brackets and zone identifiers are
+    /// not part of the address. A DNS name returns null.
+    pub fn parseLiteral(text: []const u8) ?IpAddress {
+        if (parseIpv4Literal(text)) |octets| {
+            var ip = IpAddress{ .bytes = @as([16]u8, @splat(0)), .len = 4 };
+            @memcpy(ip.bytes[0..4], &octets);
+            return ip;
+        }
+        if (std.mem.indexOfScalar(u8, text, ':') == null) return null;
+        const octets = parseIpv6Literal(text) orelse return null;
+        return .{ .bytes = octets, .len = 16 };
+    }
 };
+
+fn parseIpv4Literal(text: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var i: usize = 0;
+    var oct: usize = 0;
+    while (oct < 4) : (oct += 1) {
+        if (i >= text.len or !std.ascii.isDigit(text[i])) return null;
+        const start = i;
+        var val: u16 = 0;
+        while (i < text.len and std.ascii.isDigit(text[i])) {
+            if (i - start == 3) return null;
+            val = val * 10 + (text[i] - '0');
+            if (val > 255) return null;
+            i += 1;
+        }
+        if (i - start > 1 and text[start] == '0') return null;
+        out[oct] = @intCast(val);
+        if (oct < 3) {
+            if (i >= text.len or text[i] != '.') return null;
+            i += 1;
+        }
+    }
+    if (i != text.len) return null;
+    return out;
+}
+
+fn hexNibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+fn parseIpv6Groups(side: []const u8, out: *[8]u16) ?usize {
+    if (side.len == 0) return 0;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, side, ':');
+    while (it.next()) |part| {
+        if (n >= 8) return null;
+        if (std.mem.indexOfScalar(u8, part, '.') != null) {
+            if (it.next() != null) return null;
+            const v4 = parseIpv4Literal(part) orelse return null;
+            if (n + 2 > 8) return null;
+            out[n] = (@as(u16, v4[0]) << 8) | v4[1];
+            out[n + 1] = (@as(u16, v4[2]) << 8) | v4[3];
+            return n + 2;
+        }
+        if (part.len == 0 or part.len > 4) return null;
+        var val: u16 = 0;
+        for (part) |c| {
+            const d = hexNibble(c) orelse return null;
+            val = (val << 4) | d;
+        }
+        out[n] = val;
+        n += 1;
+    }
+    return n;
+}
+
+fn parseIpv6Literal(text: []const u8) ?[16]u8 {
+    if (text.len == 0 or text.len > 45) return null;
+    if (std.mem.indexOfScalar(u8, text, '%') != null) return null;
+    const compress = std.mem.indexOf(u8, text, "::");
+    if (compress != null and std.mem.indexOf(u8, text[compress.? + 2 ..], "::") != null) return null;
+
+    var head: [8]u16 = undefined;
+    var tail: [8]u16 = undefined;
+    const head_n: usize = if (compress) |at|
+        parseIpv6Groups(text[0..at], &head) orelse return null
+    else
+        parseIpv6Groups(text, &head) orelse return null;
+    const tail_n: usize = if (compress) |at|
+        parseIpv6Groups(text[at + 2 ..], &tail) orelse return null
+    else
+        0;
+    if (compress == null) {
+        if (head_n != 8) return null;
+    } else if (head_n + tail_n >= 8) return null;
+
+    var groups: [8]u16 = @splat(0);
+    @memcpy(groups[0..head_n], head[0..head_n]);
+    if (tail_n != 0) @memcpy(groups[8 - tail_n ..][0..tail_n], tail[0..tail_n]);
+    var raw: [16]u8 = undefined;
+    for (groups, 0..) |group, i| {
+        raw[i * 2] = @intCast(group >> 8);
+        raw[i * 2 + 1] = @intCast(group & 0xff);
+    }
+    return raw;
+}
 
 pub const Tlv = struct {
     tag: u8,
@@ -672,11 +776,19 @@ fn scanExtensionsForSct(parent: DerReader, ext_tlv: Tlv) Error!?[]const u8 {
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
+    var seen_oids: [64][]const u8 = undefined;
+    var seen_count: usize = 0;
     while (extensions.hasRemaining()) {
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
+        for (seen_oids[0..seen_count]) |prev_oid| {
+            if (std.mem.eql(u8, prev_oid, oid_tlv.value)) return error.InvalidCertificate;
+        }
+        if (seen_count >= seen_oids.len) return error.Oversize;
+        seen_oids[seen_count] = oid_tlv.value;
+        seen_count += 1;
         const critical = try readExtensionCriticalField(&one);
         const value = try one.readExpected(Tag.octet_string);
         try one.expectEmpty();
@@ -863,10 +975,11 @@ fn parseInto(comptime CertType: type, cert: *CertType, der: []const u8) Error!vo
     cert.signature_algorithm_oid = try parseAlgorithmOid(body, sig_alg);
 
     const signature = try body.readExpected(Tag.bit_string);
+    if (signature.value.len == 0 or signature.value[0] != 0) return error.InvalidBitString;
     _ = try parseBitString(signature);
     try body.expectEmpty();
 
-    try parseTbs(CertType, cert, body, tbs);
+    try parseTbs(CertType, cert, body, tbs, sig_alg.raw);
     if (cert.tbs_der.len == 0 or cert.spki_der.len == 0 or
         cert.signature_algorithm_oid.len == 0)
     {
@@ -874,7 +987,7 @@ fn parseInto(comptime CertType: type, cert: *CertType, der: []const u8) Error!vo
     }
 }
 
-fn parseTbs(comptime CertType: type, cert: *CertType, parent: DerReader, tbs: Tlv) Error!void {
+fn parseTbs(comptime CertType: type, cert: *CertType, parent: DerReader, tbs: Tlv, outer_sig_alg_raw: []const u8) Error!void {
     var tbs_reader = try parent.child(tbs);
 
     if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
@@ -885,7 +998,8 @@ fn parseTbs(comptime CertType: type, cert: *CertType, parent: DerReader, tbs: Tl
     try validatePositiveInteger(serial.value);
     cert.serial_der = serial.value;
 
-    _ = try tbs_reader.readExpected(Tag.sequence); // TBSCertificate.signature
+    const tbs_sig_alg = try tbs_reader.readExpected(Tag.sequence); // TBSCertificate.signature
+    if (!std.mem.eql(u8, tbs_sig_alg.raw, outer_sig_alg_raw)) return error.InvalidCertificate;
     const issuer = try tbs_reader.readExpected(Tag.sequence); // issuer
     cert.issuer_der = issuer.raw;
 
@@ -962,11 +1076,19 @@ fn parseExtensions(comptime CertType: type, cert: *CertType, parent: DerReader, 
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
+    var seen_oids: [64][]const u8 = undefined;
+    var seen_count: usize = 0;
     while (extensions.hasRemaining()) {
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
+        for (seen_oids[0..seen_count]) |prev_oid| {
+            if (std.mem.eql(u8, prev_oid, oid_tlv.value)) return error.InvalidCertificate;
+        }
+        if (seen_count >= seen_oids.len) return error.Oversize;
+        seen_oids[seen_count] = oid_tlv.value;
+        seen_count += 1;
 
         const critical = try readExtensionCriticalField(&one);
 
@@ -1018,8 +1140,9 @@ fn extensionOidIsSupported(oid_value: []const u8) bool {
     if (std.mem.eql(u8, oid_value, &Oid.authority_info_access)) return true;
     if (std.mem.eql(u8, oid_value, &Oid.tls_feature)) return true;
     if (std.mem.eql(u8, oid_value, &Oid.delegation_usage)) return true;
-    if (std.mem.eql(u8, oid_value, &Oid.crl_distribution_points)) return true;
-    if (std.mem.eql(u8, oid_value, &sct_list_extension_oid)) return true;
+    // cRLDistributionPoints and the CT SCT list are not interpreted. A critical
+    // copy is therefore unsupported (RFC 5280 §4.2). A non-critical copy may
+    // be ignored. This does not fetch a CRL or a CT log.
     return false;
 }
 
@@ -1032,6 +1155,48 @@ fn readExtensionCriticalField(one: *DerReader) Error!bool {
 
 fn rejectUnsupportedCriticalExtension(critical: bool, oid_value: []const u8) Error!void {
     if (critical and !extensionOidIsSupported(oid_value)) return error.UnsupportedCriticalExtension;
+}
+
+test "GAP-K14 a critical CRL distribution point or SCT list is rejected" {
+    const x509_verify = @import("x509_verify.zig");
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x14)));
+    const nb: i64 = 1_704_067_200;
+    const na: i64 = 1_924_991_999;
+    const payload = [_]u8{ 0x30, 0x00 };
+    var buf: [1024]u8 = undefined;
+
+    const critical_crl = try x509_verify.mintEd25519CertExt(&buf, "K14", "K14", kp.public_key.toBytes(), kp, nb, na, .{
+        .dns_names = &.{"k14.test"},
+        .extra_oid = &Oid.crl_distribution_points,
+        .extra_critical = true,
+        .extra_value = &payload,
+    });
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(critical_crl));
+
+    const ignored_crl = try x509_verify.mintEd25519CertExt(&buf, "K14", "K14", kp.public_key.toBytes(), kp, nb, na, .{
+        .dns_names = &.{"k14.test"},
+        .extra_oid = &Oid.crl_distribution_points,
+        .extra_value = &payload,
+    });
+    _ = try parse(ignored_crl);
+
+    const critical_sct = try x509_verify.mintEd25519CertExt(&buf, "K14", "K14", kp.public_key.toBytes(), kp, nb, na, .{
+        .dns_names = &.{"k14.test"},
+        .extra_oid = &sct_list_extension_oid,
+        .extra_critical = true,
+        .extra_value = &payload,
+    });
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(critical_sct));
+
+    const ignored_sct = try x509_verify.mintEd25519CertExt(&buf, "K14", "K14", kp.public_key.toBytes(), kp, nb, na, .{
+        .dns_names = &.{"k14.test"},
+        .extra_oid = &sct_list_extension_oid,
+        .extra_value = &payload,
+    });
+    _ = try parse(ignored_sct);
+
+    std.debug.print("GAP-K14 branch=a critical CRL distribution point or SCT list is rejected\n", .{});
 }
 
 /// authorityInfoAccess (RFC 5280 §4.2.2.1): capture the id-ad-ocsp responder URI
@@ -1124,6 +1289,11 @@ fn parseKeyUsage(comptime CertType: type, cert: *CertType, parent: DerReader, va
     if (bits.value.len < 1) return error.InvalidBitString;
     const unused = bits.value[0];
     if (unused > 7) return error.InvalidBitString;
+    if (bits.value.len == 1 and unused != 0) return error.InvalidBitString;
+    if (bits.value.len > 1 and unused > 0) {
+        const mask: u8 = (@as(u8, 1) << @intCast(unused)) - 1;
+        if ((bits.value[bits.value.len - 1] & mask) != 0) return error.InvalidBitString;
+    }
     cert.key_usage_present = true;
     if (bits.value.len >= 2) {
         cert.key_usage_digital_signature = (bits.value[1] & 0x80) != 0;
@@ -1924,11 +2094,19 @@ fn scanExtensionsFor(parent: DerReader, ext_tlv: Tlv, oid: []const u8) Error!?[]
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
+    var seen_oids: [64][]const u8 = undefined;
+    var seen_count: usize = 0;
     while (extensions.hasRemaining()) {
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
+        for (seen_oids[0..seen_count]) |prev_oid| {
+            if (std.mem.eql(u8, prev_oid, oid_tlv.value)) return error.InvalidCertificate;
+        }
+        if (seen_count >= seen_oids.len) return error.Oversize;
+        seen_oids[seen_count] = oid_tlv.value;
+        seen_count += 1;
         const critical = try readExtensionCriticalField(&one);
         const value = try one.readExpected(Tag.octet_string);
         try one.expectEmpty();
@@ -2171,4 +2349,39 @@ test "exploit: NameConstraints iPAddress and non-zero minimum set unsupported fo
     try std.testing.expect(min_cert.name_constraints_present);
     try std.testing.expect(min_cert.nc_unsupported_name_form);
     try std.testing.expectEqual(@as(usize, 1), min_cert.nc_permitted_dns_count);
+}
+
+test "x509 security: rejects duplicate extension OIDs and non-zero unused KeyUsage bits" {
+    const a = std.testing.allocator;
+    var bad_cert = std.mem.zeroes(Certificate);
+
+    // Non-zero unused bits in KeyUsage BIT STRING: unused=1, trailing byte=0x01 (masked bit is 1).
+    const bad_ku = [_]u8{ 0x03, 0x02, 0x01, 0x01 };
+    try std.testing.expectError(
+        error.InvalidBitString,
+        parseKeyUsage(Certificate, &bad_cert, DerReader.init(&bad_ku), &bad_ku),
+    );
+
+    // Duplicate BasicConstraints extension OID inside [3] EXPLICIT SEQUENCE OF Extension.
+    var ext1_inner: std.ArrayList(u8) = .empty;
+    defer ext1_inner.deinit(a);
+    try cdpTestTlv(a, &ext1_inner, Tag.oid, &Oid.basic_constraints);
+    try cdpTestTlv(a, &ext1_inner, Tag.octet_string, &.{ 0x30, 0x00 });
+    var seq_body: std.ArrayList(u8) = .empty;
+    defer seq_body.deinit(a);
+    try cdpTestTlv(a, &seq_body, Tag.sequence, ext1_inner.items);
+    try cdpTestTlv(a, &seq_body, Tag.sequence, ext1_inner.items);
+    var outer_seq: std.ArrayList(u8) = .empty;
+    defer outer_seq.deinit(a);
+    try cdpTestTlv(a, &outer_seq, Tag.sequence, seq_body.items);
+    var explicit_ext: std.ArrayList(u8) = .empty;
+    defer explicit_ext.deinit(a);
+    try cdpTestTlv(a, &explicit_ext, 0xa3, outer_seq.items);
+
+    var r = DerReader.init(explicit_ext.items);
+    const ext_tlv = try r.readExpected(0xa3);
+    try std.testing.expectError(
+        error.InvalidCertificate,
+        parseExtensions(Certificate, &bad_cert, r, ext_tlv),
+    );
 }

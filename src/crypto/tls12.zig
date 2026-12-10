@@ -32,10 +32,19 @@ pub const Error = error{
     BufferTooSmall,
     CiphertextTooLong,
     InputTooLarge,
+    InvalidExporterLabel,
     PlaintextTooLong,
+    RecordOverflow,
     SequenceExhausted,
     UnsupportedCipherSuite,
 } || std.mem.Allocator.Error;
+
+/// Refuse sequence `2^64 - 1`. Callers increment only after a successful seal
+/// or open, so the counter never wraps to nonce 0 under one traffic key.
+pub fn reserveAppSeq(seq: u64) Error!u64 {
+    if (seq == std.math.maxInt(u64)) return error.SequenceExhausted;
+    return seq;
+}
 
 pub const ContentType = enum(u8) {
     change_cipher_spec = 20,
@@ -374,6 +383,45 @@ pub fn completeRecord(buf: []const u8) Error!?Record {
     };
 }
 
+/// Frame the record carrying the initial ClientHello. RFC 5246 Appendix E.1:
+/// "TLS servers ... MUST accept any value {03,XX} as the record layer version
+/// number for ClientHello" — a client may stamp its first record with any TLS
+/// minor version (BoGo LooseInitialRecordVersion-TLS12 uses 0x03ff). A
+/// non-{03,XX} major (SSLv2 framing, garbage) is still refused. Every later
+/// record goes through `completeRecord`.
+pub fn completeInitialRecord(buf: []const u8) Error!?Record {
+    if (buf.len < record_header_len) return null;
+    const ct = ContentType.fromWire(buf[0]) orelse return error.BadRecord;
+    if (buf[1] != 0x03) return error.BadRecord;
+    const version = std.mem.readInt(u16, buf[1..3], .big);
+    const len = std.mem.readInt(u16, buf[3..5], .big);
+    if (len > max_ciphertext_len) return error.CiphertextTooLong;
+    const total = record_header_len + @as(usize, len);
+    if (buf.len < total) return null;
+    return .{
+        .content_type = ct,
+        .version = version,
+        .fragment = buf[record_header_len..total],
+        .wire_len = total,
+    };
+}
+
+test "tls12 initial ClientHello record accepts any {03,XX} record version and refuses another major" {
+    const body = [_]u8{ 0x01, 0x00, 0x00, 0x00 };
+    for ([_]u8{ 0x00, 0x01, 0x03, 0x04, 0xff }) |minor| {
+        const rec = [_]u8{ 22, 0x03, minor, 0x00, 0x04 } ++ body;
+        const got = (try completeInitialRecord(&rec)).?;
+        try std.testing.expectEqual(@as(usize, rec.len), got.wire_len);
+        try std.testing.expectEqualSlices(u8, &body, got.fragment);
+    }
+    // The strict framer used after the ClientHello still refuses 0x03ff.
+    const loose = [_]u8{ 22, 0x03, 0xff, 0x00, 0x04 } ++ body;
+    try std.testing.expectError(error.BadRecord, completeRecord(&loose));
+    const garbage = [_]u8{ 22, 0x12, 0x34, 0x00, 0x04 } ++ body;
+    try std.testing.expectError(error.BadRecord, completeInitialRecord(&garbage));
+    try std.testing.expect((try completeInitialRecord(loose[0..6])) == null);
+}
+
 pub fn writePlainRecord(
     allocator: std.mem.Allocator,
     content_type: ContentType,
@@ -381,7 +429,7 @@ pub fn writePlainRecord(
 ) Error![]u8 {
     if (plaintext.len > max_plaintext_len) return error.PlaintextTooLong;
     const out = try allocator.alloc(u8, record_header_len + plaintext.len);
-    out[0] = @intFromEnum(content_type);
+    out[0] = @backingInt(content_type);
     std.mem.writeInt(u16, out[1..3], tls_version, .big);
     std.mem.writeInt(u16, out[3..5], @intCast(plaintext.len), .big);
     @memcpy(out[record_header_len..], plaintext);
@@ -405,7 +453,7 @@ pub fn sealRecordAlloc(
     const out = try allocator.alloc(u8, record_header_len + fragment_len);
     errdefer allocator.free(out);
 
-    out[0] = @intFromEnum(content_type);
+    out[0] = @backingInt(content_type);
     std.mem.writeInt(u16, out[1..3], tls_version, .big);
     std.mem.writeInt(u16, out[3..5], @intCast(fragment_len), .big);
 
@@ -413,12 +461,13 @@ pub fn sealRecordAlloc(
     var aad = makeAad(seq, content_type, @intCast(plaintext.len));
     const ciphertext = out[record_header_len + explicit_len ..][0..plaintext.len];
     const tag_out = out[record_header_len + explicit_len + plaintext.len ..][0..tag_len];
-    if (explicit_len != 0) std.mem.writeInt(u64, out[record_header_len..][0..8], seq, .big);
+    if (explicit_len != 0) out[record_header_len..][0..8].* = gcmExplicitNonce(seq);
 
     switch (suite.aead()) {
         .aes_128_gcm => {
             var key: [Aes128Gcm.key_length]u8 = undefined;
             @memcpy(&key, keys.key[0..Aes128Gcm.key_length]);
+            defer std.crypto.secureZero(u8, &key);
             var tag: [Aes128Gcm.tag_length]u8 = undefined;
             Aes128Gcm.encrypt(ciphertext, &tag, plaintext, &aad, nonce, key);
             @memcpy(tag_out, &tag);
@@ -426,6 +475,7 @@ pub fn sealRecordAlloc(
         .aes_256_gcm => {
             var key: [Aes256Gcm.key_length]u8 = undefined;
             @memcpy(&key, keys.key[0..Aes256Gcm.key_length]);
+            defer std.crypto.secureZero(u8, &key);
             var tag: [Aes256Gcm.tag_length]u8 = undefined;
             Aes256Gcm.encrypt(ciphertext, &tag, plaintext, &aad, nonce, key);
             @memcpy(tag_out, &tag);
@@ -433,6 +483,7 @@ pub fn sealRecordAlloc(
         .chacha20_poly1305 => {
             var key: [ChaCha20Poly1305.key_length]u8 = undefined;
             @memcpy(&key, keys.key[0..ChaCha20Poly1305.key_length]);
+            defer std.crypto.secureZero(u8, &key);
             var tag: [ChaCha20Poly1305.tag_length]u8 = undefined;
             ChaCha20Poly1305.encrypt(ciphertext, &tag, plaintext, &aad, nonce, key);
             @memcpy(tag_out, &tag);
@@ -453,9 +504,9 @@ pub fn openRecordAlloc(
     if (parsed.wire_len != record.len) return error.BadRecord;
     const tag_len = suite.tagLen();
     const explicit_len = suite.explicitNonceLen();
-    if (parsed.fragment.len < explicit_len + tag_len) return error.BadRecord;
+    if (parsed.fragment.len < explicit_len + tag_len) return error.AeadAuthFailed;
     const cipher_len = parsed.fragment.len - explicit_len - tag_len;
-    if (cipher_len > max_plaintext_len) return error.PlaintextTooLong;
+    if (cipher_len > max_plaintext_len) return error.RecordOverflow;
     const ciphertext = parsed.fragment[explicit_len .. explicit_len + cipher_len];
     const tag = parsed.fragment[explicit_len + cipher_len ..];
     // AES-GCM (RFC 5288): the 8-byte explicit nonce is chosen by the SENDER and
@@ -472,12 +523,16 @@ pub fn openRecordAlloc(
     } else makeNonce(suite, keys.iv, seq);
     var aad = makeAad(seq, parsed.content_type, @intCast(cipher_len));
     const plaintext = try allocator.alloc(u8, cipher_len);
-    errdefer allocator.free(plaintext);
+    errdefer {
+        std.crypto.secureZero(u8, plaintext);
+        allocator.free(plaintext);
+    }
 
     switch (suite.aead()) {
         .aes_128_gcm => {
             var key: [Aes128Gcm.key_length]u8 = undefined;
             @memcpy(&key, keys.key[0..Aes128Gcm.key_length]);
+            defer std.crypto.secureZero(u8, &key);
             var tag_arr: [Aes128Gcm.tag_length]u8 = undefined;
             @memcpy(&tag_arr, tag);
             Aes128Gcm.decrypt(plaintext, ciphertext, tag_arr, &aad, nonce, key) catch return error.AeadAuthFailed;
@@ -485,6 +540,7 @@ pub fn openRecordAlloc(
         .aes_256_gcm => {
             var key: [Aes256Gcm.key_length]u8 = undefined;
             @memcpy(&key, keys.key[0..Aes256Gcm.key_length]);
+            defer std.crypto.secureZero(u8, &key);
             var tag_arr: [Aes256Gcm.tag_length]u8 = undefined;
             @memcpy(&tag_arr, tag);
             Aes256Gcm.decrypt(plaintext, ciphertext, tag_arr, &aad, nonce, key) catch return error.AeadAuthFailed;
@@ -492,12 +548,26 @@ pub fn openRecordAlloc(
         .chacha20_poly1305 => {
             var key: [ChaCha20Poly1305.key_length]u8 = undefined;
             @memcpy(&key, keys.key[0..ChaCha20Poly1305.key_length]);
+            defer std.crypto.secureZero(u8, &key);
             var tag_arr: [ChaCha20Poly1305.tag_length]u8 = undefined;
             @memcpy(&tag_arr, tag);
             ChaCha20Poly1305.decrypt(plaintext, ciphertext, tag_arr, &aad, nonce, key) catch return error.AeadAuthFailed;
         },
     }
     return .{ .content_type = parsed.content_type, .plaintext = plaintext };
+}
+
+/// The 8-byte GCM explicit nonce (RFC 5288 §3 `GCMNonce.nonce_explicit`) this
+/// engine sends for record sequence `seq`: exactly `seq` big-endian, as RFC 5288
+/// §3 recommends. Kernel-TLS handoff (Linux `tls12_crypto_info_aes_gcm_*`)
+/// depends on this invariant: the kernel writes its `iv` field as the explicit
+/// nonce and increments it together with `rec_seq` after every record, so
+/// installing `iv = rec_seq = seq` keeps the kernel on the same `salt ‖ seq`
+/// nonce line and no nonce is ever reused across the userspace→kernel cut.
+pub fn gcmExplicitNonce(seq: u64) [8]u8 {
+    var out: [8]u8 = undefined;
+    std.mem.writeInt(u64, &out, seq, .big);
+    return out;
 }
 
 fn makeNonce(suite: CipherSuite, fixed_iv: [12]u8, seq: u64) [12]u8 {
@@ -520,10 +590,93 @@ fn makeNonce(suite: CipherSuite, fixed_iv: [12]u8, seq: u64) [12]u8 {
 fn makeAad(seq: u64, content_type: ContentType, plaintext_len: u16) [13]u8 {
     var aad: [13]u8 = undefined;
     std.mem.writeInt(u64, aad[0..8], seq, .big);
-    aad[8] = @intFromEnum(content_type);
+    aad[8] = @backingInt(content_type);
     std.mem.writeInt(u16, aad[9..11], tls_version, .big);
     std.mem.writeInt(u16, aad[11..13], plaintext_len, .big);
     return aad;
+}
+
+/// RFC 5705 exporter labels that would collide with the TLS 1.2 key schedule
+/// itself (RFC 5705 section 4: "labels ... MUST NOT" reuse PRF labels already
+/// used by TLS). Exporting under one of these could reproduce Finished
+/// verify_data or key-block material, so they are refused outright.
+const exporter_reserved_labels = [_][]const u8{
+    "client finished",
+    "server finished",
+    "master secret",
+    "extended master secret",
+    "key expansion",
+};
+
+/// RFC 5705 TLS 1.2 keying-material exporter:
+///   PRF(master_secret, label, client_random || server_random
+///       [|| uint16 context_length || context])
+/// `context == null` is the RFC 5705 "no context" form; a non-null (possibly
+/// empty) slice is the "context provided" form, which is a DIFFERENT output
+/// because the two-byte length is part of the seed. Callers must pass the
+/// RFC 7627 extended master secret here (the session-hash-bound secret) so the
+/// exported value is unique to this handshake (no triple-handshake
+/// synchronisation); enforcing that is the engine's job, not this primitive's.
+pub fn exportKeyingMaterial(
+    alg: HashAlg,
+    master_secret: *const [master_secret_len]u8,
+    client_random: *const [32]u8,
+    server_random: *const [32]u8,
+    label: []const u8,
+    context: ?[]const u8,
+    out: []u8,
+) Error!void {
+    if (label.len == 0) return error.InvalidExporterLabel;
+    for (exporter_reserved_labels) |reserved| {
+        if (std.mem.eql(u8, label, reserved)) return error.InvalidExporterLabel;
+    }
+    var ctx_len_buf: [2]u8 = undefined;
+    var parts_buf: [6][]const u8 = undefined;
+    var n: usize = 0;
+    parts_buf[n] = label;
+    n += 1;
+    parts_buf[n] = client_random;
+    n += 1;
+    parts_buf[n] = server_random;
+    n += 1;
+    if (context) |ctx| {
+        if (ctx.len > std.math.maxInt(u16)) return error.InputTooLarge;
+        std.mem.writeInt(u16, &ctx_len_buf, @intCast(ctx.len), .big);
+        parts_buf[n] = &ctx_len_buf;
+        n += 1;
+        parts_buf[n] = ctx;
+        n += 1;
+    }
+    switch (alg) {
+        .sha256 => pHashParts(HmacSha256, master_secret, parts_buf[0..n], out),
+        .sha384 => pHashParts(HmacSha384, master_secret, parts_buf[0..n], out),
+    }
+}
+
+/// P_hash (RFC 5246 section 5) over a seed given as concatenated parts. Unlike
+/// `pHash` it streams the seed through HMAC, so the exporter's label/context
+/// are not limited by a fixed seed buffer.
+fn pHashParts(comptime Hmac: type, secret: []const u8, seed_parts: []const []const u8, out: []u8) void {
+    var a: [Hmac.mac_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &a);
+    {
+        var h = Hmac.init(secret);
+        for (seed_parts) |part| h.update(part);
+        h.final(&a);
+    }
+    var done: usize = 0;
+    while (done < out.len) {
+        var block: [Hmac.mac_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &block);
+        var h = Hmac.init(secret);
+        h.update(&a);
+        for (seed_parts) |part| h.update(part);
+        h.final(&block);
+        const take = @min(block.len, out.len - done);
+        @memcpy(out[done .. done + take], block[0..take]);
+        done += take;
+        Hmac.create(&a, &a, secret);
+    }
 }
 
 pub fn constantTimeEq(a: []const u8, b: []const u8) bool {
@@ -629,4 +782,89 @@ test "TLS 1.2 AEAD record round trips GCM and ChaCha" {
         try std.testing.expectEqual(ContentType.application_data, opened.content_type);
         try std.testing.expectEqualSlices(u8, "hello tls12", opened.plaintext);
     }
+}
+
+test "TLS 1.2 RFC 5705 exporter matches an independent P_hash implementation" {
+    // Expected values computed with an INDEPENDENT P_SHA256/P_SHA384
+    // implementation (Python stdlib hmac/hashlib), not this module's PRF:
+    //   PRF(ms, label, client_random || server_random [|| u16 len || ctx]).
+    var ms: [master_secret_len]u8 = undefined;
+    for (&ms, 0..) |*b, i| b.* = @intCast(i); // 0x00..0x2f
+    var cr: [32]u8 = undefined;
+    for (&cr, 0..) |*b, i| b.* = @intCast(0x40 + i);
+    var sr: [32]u8 = undefined;
+    for (&sr, 0..) |*b, i| b.* = @intCast(0x60 + i);
+
+    // "context provided" with a zero-length context: the 0x0000 length is in
+    // the seed (RFC 9266 tls-exporter shape).
+    const expected_ctx_empty = [_]u8{
+        0xc4, 0x6f, 0x91, 0xfe, 0x7e, 0xfa, 0xa1, 0x29, 0xcc, 0x69, 0xfe, 0xdc, 0xb3, 0xf3, 0x6d, 0xf3,
+        0x54, 0x15, 0x23, 0xe6, 0xa4, 0x93, 0x6d, 0x0e, 0x4a, 0x3e, 0x33, 0x33, 0x5f, 0x2f, 0x78, 0xae,
+    };
+    var got: [32]u8 = undefined;
+    try exportKeyingMaterial(.sha256, &ms, &cr, &sr, "EXPORTER-Channel-Binding", "", &got);
+    try std.testing.expectEqualSlices(u8, &expected_ctx_empty, &got);
+
+    // "no context": a different seed and therefore a different value.
+    const expected_no_ctx = [_]u8{
+        0xbb, 0xf6, 0x62, 0x17, 0x55, 0xbb, 0x7e, 0x52, 0x3d, 0xa7, 0x0f, 0xda, 0xc8, 0xef, 0x24, 0xcb,
+        0x75, 0xc7, 0x0c, 0xc8, 0x98, 0x96, 0xaa, 0x01, 0x7c, 0xbf, 0x48, 0x03, 0x51, 0xdf, 0xf8, 0xba,
+    };
+    try exportKeyingMaterial(.sha256, &ms, &cr, &sr, "EXPORTER-Channel-Binding", null, &got);
+    try std.testing.expectEqualSlices(u8, &expected_no_ctx, &got);
+
+    // SHA-384 PRF, non-empty context, output spanning more than one HMAC block.
+    const expected384 = [_]u8{
+        0x16, 0x2b, 0xd5, 0x90, 0x6c, 0xb1, 0x3d, 0x10, 0x42, 0xf5, 0xfd, 0xfb, 0x2f, 0xd5, 0x57, 0x58,
+        0xb9, 0x72, 0xdd, 0x16, 0xe8, 0x5f, 0xc0, 0x87, 0x5d, 0x2f, 0xb7, 0x8f, 0x52, 0x0d, 0x98, 0x00,
+        0x9c, 0x23, 0x65, 0x56, 0x9b, 0xda, 0x4e, 0x93,
+    };
+    var got384: [40]u8 = undefined;
+    try exportKeyingMaterial(.sha384, &ms, &cr, &sr, "EXPERIMENTAL-onyx", "onyx", &got384);
+    try std.testing.expectEqualSlices(u8, &expected384, &got384);
+
+    // The streamed P_hash agrees with the fixed-buffer PRF on the same seed.
+    var via_prf: [32]u8 = undefined;
+    try prf(.sha256, &ms, "EXPORTER-Channel-Binding", &(cr ++ sr ++ [_]u8{ 0, 0 }), &via_prf);
+    try std.testing.expectEqualSlices(u8, &expected_ctx_empty, &via_prf);
+}
+
+test "TLS 1.2 exporter refuses key-schedule labels, empty labels and oversized context" {
+    const ms: [master_secret_len]u8 = @splat(0x11);
+    const cr: [32]u8 = @splat(0x22);
+    const sr: [32]u8 = @splat(0x33);
+    var out: [32]u8 = undefined;
+    for ([_][]const u8{ "", "client finished", "server finished", "master secret", "extended master secret", "key expansion" }) |label| {
+        try std.testing.expectError(error.InvalidExporterLabel, exportKeyingMaterial(.sha256, &ms, &cr, &sr, label, null, &out));
+    }
+    const big: [std.math.maxInt(u16) + 1]u8 = @splat(0);
+    try std.testing.expectError(error.InputTooLarge, exportKeyingMaterial(.sha256, &ms, &cr, &sr, "EXPERIMENTAL-x", &big, &out));
+    // The maximum encodable context length is accepted.
+    try exportKeyingMaterial(.sha256, &ms, &cr, &sr, "EXPERIMENTAL-x", big[0..std.math.maxInt(u16)], &out);
+}
+
+test "TLS 1.2 GCM explicit nonce is the record sequence (kTLS handoff invariant)" {
+    // The kernel's TLS 1.2 GCM TX path emits `iv` as the explicit nonce and
+    // increments it with `rec_seq`; a kTLS handoff at sequence N installs
+    // iv = rec_seq = N. That is only collision-free if every record this engine
+    // sealed under the key used explicit nonce == its sequence number.
+    const allocator = std.testing.allocator;
+    var keys: DirectionKeys = .{};
+    for (keys.key[0..32], 0..) |*b, i| b.* = @intCast(i);
+    keys.iv[0..4].* = .{ 0xde, 0xad, 0xbe, 0xef };
+    const suites = [_]CipherSuite{ .tls_ecdhe_ecdsa_with_aes_128_gcm_sha256, .tls_ecdhe_rsa_with_aes_256_gcm_sha384 };
+    for (suites) |suite| {
+        for ([_]u64{ 0, 1, 0x0102030405060708, std.math.maxInt(u64) - 1 }) |seq| {
+            const rec = try sealRecordAlloc(allocator, suite, &keys, seq, .application_data, "x");
+            defer allocator.free(rec);
+            var be: [8]u8 = undefined;
+            std.mem.writeInt(u64, &be, seq, .big);
+            try std.testing.expectEqualSlices(u8, &be, &gcmExplicitNonce(seq));
+            try std.testing.expectEqualSlices(u8, &be, rec[record_header_len..][0..8]);
+        }
+    }
+    // ChaCha20-Poly1305 (RFC 7905 §2) carries no explicit nonce at all.
+    const rec = try sealRecordAlloc(allocator, .tls_ecdhe_rsa_with_chacha20_poly1305_sha256, &keys, 5, .application_data, "x");
+    defer allocator.free(rec);
+    try std.testing.expectEqual(record_header_len + 1 + 16, rec.len);
 }
