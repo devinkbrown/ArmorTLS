@@ -88,6 +88,16 @@ const max_reassembled_handshake_bytes: usize = 64 * 1024;
 /// fits well under this.
 const max_reassembled_certificate_bytes: usize = 512 * 1024;
 
+/// Outbound TLS 1.2 per-key record budget. BCP 195 §4.4 recommends the TLS 1.3
+/// AES-GCM 2^24.5 CL for TLS 1.2 as well; use the conservative 2^24 project
+/// limit. ChaCha uses a conservative 2^32 operational cap, below sequence wrap.
+fn outboundRecordLimit12(suite: tls12.CipherSuite) u64 {
+    return switch (suite.aead()) {
+        .aes_128_gcm, .aes_256_gcm => tls_record.aes_gcm_record_limit,
+        .chacha20_poly1305 => tls_record.chacha_record_limit,
+    };
+}
+
 pub const Error = tls12.Error || ecdh_p256.EcdhError || ecdsa_p256.DerError ||
     ecdsa_p256.Sec1Error || rsa_verify.Error || x509.Error || x509_verify.Error ||
     tls_resumption.Error || Allocator.Error || error{
@@ -322,10 +332,8 @@ pub const Client = struct {
     /// CertificateStatus MUST follow Certificate.
     server_signaled_ocsp: bool = false,
     leaf_must_staple: bool = false,
-    leaf_serial: ?[]u8 = null,
-    issuer_spki: ?[]u8 = null,
-    issuer_subject_der: ?[]u8 = null,
-    issuer_public_key: ?[]u8 = null,
+    ocsp_leaf_der: ?[]u8 = null,
+    ocsp_issuer_der: ?[]u8 = null,
     ocsp_staple: ?[]u8 = null,
     seen_new_session_ticket: bool = false,
     flight_stage: FlightStage = .start,
@@ -364,10 +372,8 @@ pub const Client = struct {
         if (self.selected_alpn) |p| self.allocator.free(p);
         if (self.resume_ticket) |t| self.allocator.free(t);
         if (self.captured_session_ticket) |t| self.allocator.free(t);
-        if (self.leaf_serial) |s| self.allocator.free(s);
-        if (self.issuer_spki) |s| self.allocator.free(s);
-        if (self.issuer_subject_der) |s| self.allocator.free(s);
-        if (self.issuer_public_key) |s| self.allocator.free(s);
+        if (self.ocsp_leaf_der) |der| self.allocator.free(der);
+        if (self.ocsp_issuer_der) |der| self.allocator.free(der);
         if (self.ocsp_staple) |s| self.allocator.free(s);
         if (self.crl) |d| self.allocator.free(d);
         self.recv_buf.deinit(self.allocator);
@@ -676,7 +682,12 @@ pub const Client = struct {
         const suite = self.selected_suite orelse return error.BadState;
         const limit = tls_record.recordContentLimit12(self.peer_record_size_limit);
         const count = @max(@as(usize, 1), appdata.len / limit + @intFromBool(appdata.len % limit != 0));
-        if (count > std.math.maxInt(u64) - self.app_write_seq) return error.SequenceExhausted;
+        try tls_record.checkRecordBudget(
+            self.app_write_seq,
+            @intCast(count),
+            outboundRecordLimit12(suite),
+            1,
+        );
         const overhead = 5 + suite.explicitNonceLen() + suite.tagLen();
         const extra = std.math.mul(usize, count, overhead) catch return error.PlaintextTooLong;
         const wire_len = std.math.add(usize, appdata.len, extra) catch return error.PlaintextTooLong;
@@ -710,6 +721,7 @@ pub const Client = struct {
         if (self.state == .connected or self.hs_write_seq != 0) {
             const suite = self.selected_suite orelse return null;
             const seq = if (self.state == .connected) self.app_write_seq else self.hs_write_seq;
+            tls_record.checkRecordBudget(seq, 1, outboundRecordLimit12(suite), 0) catch return null;
             _ = tls12.reserveAppSeq(seq) catch return null;
             const record = tls12.sealRecordAlloc(self.allocator, suite, &self.keys.client_write, seq, .alert, &body) catch return null;
             if (self.state == .connected) self.app_write_seq = seq + 1 else self.hs_write_seq = seq + 1;
@@ -730,6 +742,7 @@ pub const Client = struct {
     pub fn closeNotify(self: *Client) Error![]u8 {
         if (self.write_closed or self.alert_taken or self.state != .connected) return error.BadState;
         const suite = self.selected_suite orelse return error.BadState;
+        try tls_record.checkRecordBudget(self.app_write_seq, 1, outboundRecordLimit12(suite), 0);
         const seq = try tls12.reserveAppSeq(self.app_write_seq);
         const body = [_]u8{ @backingInt(tls_alert.AlertLevel.warning), @backingInt(tls_alert.AlertDescription.close_notify) };
         const record = try tls12.sealRecordAlloc(self.allocator, suite, &self.keys.client_write, seq, .alert, &body);
@@ -1154,19 +1167,19 @@ pub const Client = struct {
 
     fn captureLeafRevocationInputs(self: *Client, leaf_der: []const u8, issuer_der: []const u8) Error!void {
         const leaf = try x509.parse(leaf_der);
-        self.leaf_must_staple = leaf.must_staple;
-        if (self.leaf_serial) |old| self.allocator.free(old);
-        self.leaf_serial = try self.allocator.dupe(u8, leaf.serial_der);
         const issuer = try x509.parse(issuer_der);
-        if (self.issuer_spki) |old| self.allocator.free(old);
-        self.issuer_spki = try self.allocator.dupe(u8, issuer.spki_der);
-        if (self.issuer_subject_der) |old| self.allocator.free(old);
-        self.issuer_subject_der = try self.allocator.dupe(u8, issuer.subject_der);
-        if (self.issuer_public_key) |old| self.allocator.free(old);
-        self.issuer_public_key = try self.allocator.dupe(u8, issuer.subject_public_key);
         if (self.crl) |der| {
             try checkCrlRevocation(der, issuer.spki_der, leaf.serial_der, self.now_unix_seconds, self.require_crl);
         }
+        const owned_leaf = try self.allocator.dupe(u8, leaf_der);
+        errdefer self.allocator.free(owned_leaf);
+        const owned_issuer = try self.allocator.dupe(u8, issuer_der);
+        errdefer self.allocator.free(owned_issuer);
+        if (self.ocsp_leaf_der) |old| self.allocator.free(old);
+        if (self.ocsp_issuer_der) |old| self.allocator.free(old);
+        self.ocsp_leaf_der = owned_leaf;
+        self.ocsp_issuer_der = owned_issuer;
+        self.leaf_must_staple = leaf.must_staple;
     }
 
     fn parseCertificateStatus(self: *Client, body: []const u8) Error!void {
@@ -1177,15 +1190,9 @@ pub const Client = struct {
             self.ocsp_staple = copy;
             return;
         }
-        const issuer_spki = self.issuer_spki orelse return error.BadCertificate;
-        const issuer_subject = self.issuer_subject_der orelse return error.BadCertificate;
-        const issuer_key = self.issuer_public_key orelse return error.BadCertificate;
-        const serial = self.leaf_serial orelse return error.BadCertificate;
-        try verifyOcspStapleForLeaf(staple, issuer_spki, .{
-            .issuer_name_der = issuer_subject,
-            .issuer_key_bytes = issuer_key,
-            .serial_der = serial,
-        }, self.now_unix_seconds);
+        const leaf_der = self.ocsp_leaf_der orelse return error.BadCertificate;
+        const issuer_der = self.ocsp_issuer_der orelse return error.BadCertificate;
+        try verifyOcspStapleForLeaf(staple, leaf_der, issuer_der, self.now_unix_seconds);
         self.ocsp_staple = copy;
     }
 
@@ -1230,6 +1237,7 @@ pub const Client = struct {
 
     fn buildClientFlight(self: *Client) Error![]u8 {
         const suite = self.selected_suite orelse return error.BadState;
+        try tls_record.checkRecordBudget(self.hs_write_seq, 1, outboundRecordLimit12(suite), 1);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
 
@@ -1359,6 +1367,7 @@ pub const Client = struct {
     /// ServerHello[, NewSessionTicket], server Finished).
     fn buildResumedClientFlight(self: *Client) Error![]u8 {
         const suite = self.selected_suite orelse return error.BadState;
+        try tls_record.checkRecordBudget(self.hs_write_seq, 1, outboundRecordLimit12(suite), 1);
         const verify = try tls12.finishedVerifyData(suite, &self.master_secret, "client finished", self.transcript.items);
         var fin: std.ArrayList(u8) = .empty;
         defer fin.deinit(self.allocator);
@@ -1493,13 +1502,17 @@ fn checkCrlRevocation(
     if (crl.isSerialRevoked(parsed, leaf_serial_der)) return error.CertificateRevoked;
 }
 
-fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, cert_id: ocsp.CertIdInput, now_unix: ?i64) Error!void {
+fn verifyOcspStapleForLeaf(staple_der: []const u8, leaf_der: []const u8, issuer_der: []const u8, now_unix: ?i64) Error!void {
+    const leaf = x509.parse(leaf_der) catch return error.BadCertificate;
+    const issuer = x509.parse(issuer_der) catch return error.BadCertificate;
+    const cert_id: ocsp.CertIdInput = .{
+        .issuer_name_der = leaf.issuer_der,
+        .issuer_key_bytes = issuer.subject_public_key,
+        .serial_der = leaf.serial_der,
+    };
     const parsed = ocsp.parse(staple_der) catch return error.BadCertificate;
-    const authenticated = if (now_unix) |now|
-        ocsp.verifyResponseSignatureWithChain(parsed, issuer_spki_der, now)
-    else
-        ocsp.verifyResponseSignature(parsed, issuer_spki_der);
-    if (!authenticated) return error.BadCertificate;
+    if (parsed.response_status != .successful) return error.BadCertificate;
+    if (!ocsp.verifyResponseSignatureWithIssuer(parsed, issuer, now_unix)) return error.BadCertificate;
     const single = ocsp.singleForCertId(parsed, cert_id) orelse return error.BadCertificate;
     switch (single.cert_status) {
         .revoked => return error.CertificateRevoked,
@@ -1507,8 +1520,7 @@ fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, 
         .good => {},
     }
     if (now_unix) |now| {
-        if (!ocsp.isStapleServableForCertId(staple_der, issuer_spki_der, cert_id, now, 60))
-            return error.BadCertificate;
+        if (!ocsp.singleServable(single, now, 60)) return error.BadCertificate;
     }
 }
 
@@ -2747,6 +2759,71 @@ test "exploit: TLS 1.2 CertificateStatus body must be status_type=ocsp" {
     try std.testing.expectEqualSlices(u8, ok[4..], try parseCertificateStatusOcsp(&ok));
 }
 
+test "TLS 1.2 OCSP CertID hashes the leaf issuer Name encoding" {
+    const allocator = std.testing.allocator;
+    const ed25519 = std.crypto.sign.Ed25519;
+    const issuer_key = try ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x69)));
+    const leaf_key = try ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x6A)));
+    var issuer_buf: [1024]u8 = undefined;
+    var leaf_buf: [1024]u8 = undefined;
+    const issuer_der = try x509_verify.mintEd25519CertExt(
+        &issuer_buf,
+        "TLS12 OCSP Root",
+        "TLS12 OCSP Root",
+        issuer_key.public_key.toBytes(),
+        issuer_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{ .is_ca = true },
+    );
+    const leaf_der = try x509_verify.mintEd25519CertExt(
+        &leaf_buf,
+        "tls12 ocsp root",
+        "ocsp-leaf.test",
+        leaf_key.public_key.toBytes(),
+        issuer_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{ .dns_names = &.{"ocsp-leaf.test"}, .key_usage_digital_signature = true },
+    );
+    const now: i64 = 1_800_000_000;
+    try verifyChainToTrustAnchors(&.{leaf_der}, &.{issuer_der}, "ocsp-leaf.test", now);
+    const leaf = try x509.parse(leaf_der);
+    const issuer = try x509.parse(issuer_der);
+    try std.testing.expect(!std.mem.eql(u8, leaf.issuer_der, issuer.subject_der));
+
+    const identity: ocsp.CertIdInput = .{
+        .issuer_name_der = leaf.issuer_der,
+        .issuer_key_bytes = issuer.subject_public_key,
+        .serial_der = leaf.serial_der,
+    };
+    const valid = try ocsp.testSignedOcspResponseForCertIdAt(
+        allocator,
+        issuer_key,
+        identity,
+        .good,
+        "20270115070000Z",
+        "20270115070000Z",
+        "20270115090000Z",
+    );
+    defer allocator.free(valid);
+    try verifyOcspStapleForLeaf(valid, leaf_der, issuer_der, now);
+
+    var wrong_identity = identity;
+    wrong_identity.issuer_name_der = issuer.subject_der;
+    const issuer_subject_hashed = try ocsp.testSignedOcspResponseForCertIdAt(
+        allocator,
+        issuer_key,
+        wrong_identity,
+        .good,
+        "20270115070000Z",
+        "20270115070000Z",
+        "20270115090000Z",
+    );
+    defer allocator.free(issuer_subject_hashed);
+    try std.testing.expectError(error.BadCertificate, verifyOcspStapleForLeaf(issuer_subject_hashed, leaf_der, issuer_der, now));
+}
+
 fn recordLimitConnectedClient12(a: Allocator) !Client {
     var client = try Client.init(a, .{ .server_name = "test", .trust_anchors = &.{}, .receive_record_size_limit = 64 });
     client.state = .connected;
@@ -2754,6 +2831,105 @@ fn recordLimitConnectedClient12(a: Allocator) !Client {
     client.peer_record_size_limit = 64;
     client.record_size_limit_negotiated = true;
     return client;
+}
+
+test "TLS 1.2 client outbound budget counts Finished, preflights batches and leaves final control" {
+    const a = std.testing.allocator;
+    const suites = [_]tls12.CipherSuite{
+        .tls_ecdhe_ecdsa_with_aes_128_gcm_sha256,
+        .tls_ecdhe_ecdsa_with_aes_256_gcm_sha384,
+        .tls_ecdhe_ecdsa_with_chacha20_poly1305_sha256,
+    };
+    const payload: [65]u8 = @splat(0x61);
+
+    for (suites) |suite| {
+        const budget = outboundRecordLimit12(suite);
+        var client = try recordLimitConnectedClient12(a);
+        defer client.deinit();
+        client.selected_suite = suite;
+
+        // Two data records fit when they leave exactly one final slot for close_notify.
+        client.app_write_seq = budget - 3;
+        const wire = try client.encrypt(&payload);
+        defer a.free(wire);
+        try std.testing.expectEqual(budget - 1, client.app_write_seq);
+        var off: usize = 0;
+        var record_count: u64 = 0;
+        while (off < wire.len) {
+            const record_len = 5 + @as(usize, std.mem.readInt(u16, wire[off..][3..5], .big));
+            const opened = try tls12.openRecordAlloc(
+                a,
+                suite,
+                &client.keys.client_write,
+                budget - 3 + record_count,
+                wire[off..][0..record_len],
+            );
+            defer a.free(opened.plaintext);
+            try std.testing.expectEqual(tls12.ContentType.application_data, opened.content_type);
+            record_count += 1;
+            off += record_len;
+        }
+        try std.testing.expectEqual(@as(u64, 2), record_count);
+        const close = try client.closeNotify();
+        defer a.free(close);
+        const opened_close = try tls12.openRecordAlloc(a, suite, &client.keys.client_write, budget - 1, close);
+        defer a.free(opened_close.plaintext);
+        try std.testing.expectEqual(tls12.ContentType.alert, opened_close.content_type);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, opened_close.plaintext);
+        try std.testing.expectEqual(budget, client.app_write_seq);
+
+        // A batch that cannot leave the close slot fails before sealing any part.
+        var atomic = try recordLimitConnectedClient12(a);
+        defer atomic.deinit();
+        atomic.selected_suite = suite;
+        atomic.app_write_seq = budget - 2;
+        try std.testing.expectError(error.SequenceExhausted, atomic.encrypt(&payload));
+        try std.testing.expectEqual(budget - 2, atomic.app_write_seq);
+        const one = try atomic.encrypt("one record remains");
+        defer a.free(one);
+        try std.testing.expectEqual(budget - 1, atomic.app_write_seq);
+        const final_close = try atomic.closeNotify();
+        defer a.free(final_close);
+        try std.testing.expectEqual(budget, atomic.app_write_seq);
+
+        var finished = try recordLimitConnectedClient12(a);
+        defer finished.deinit();
+        finished.selected_suite = suite;
+        finished.hs_write_seq = budget - 2;
+        const flight = try finished.buildResumedClientFlight();
+        defer a.free(flight);
+        try std.testing.expectEqual(budget - 1, finished.hs_write_seq);
+        finished.app_write_seq = finished.hs_write_seq;
+        const after_finished_close = try finished.closeNotify();
+        defer a.free(after_finished_close);
+        try std.testing.expectEqual(budget, finished.app_write_seq);
+
+        var finished_refused = try recordLimitConnectedClient12(a);
+        defer finished_refused.deinit();
+        finished_refused.selected_suite = suite;
+        finished_refused.hs_write_seq = budget - 1;
+        try std.testing.expectError(error.SequenceExhausted, finished_refused.buildResumedClientFlight());
+        try std.testing.expectEqual(budget - 1, finished_refused.hs_write_seq);
+        try std.testing.expectEqual(@as(usize, 0), finished_refused.transcript.items.len);
+
+        var exhausted = try recordLimitConnectedClient12(a);
+        defer exhausted.deinit();
+        exhausted.selected_suite = suite;
+        exhausted.app_write_seq = budget;
+        try std.testing.expectError(error.SequenceExhausted, exhausted.encrypt("too late"));
+        try std.testing.expectError(error.SequenceExhausted, exhausted.closeNotify());
+        try std.testing.expect(exhausted.takeAlert(error.BadRecord) == null);
+        try std.testing.expectEqual(budget, exhausted.app_write_seq);
+
+        var final_alert = try recordLimitConnectedClient12(a);
+        defer final_alert.deinit();
+        final_alert.selected_suite = suite;
+        final_alert.app_write_seq = budget - 1;
+        const alert = final_alert.takeAlert(error.BadRecord) orelse return error.TestUnexpectedResult;
+        defer a.free(alert);
+        try std.testing.expectEqual(budget, final_alert.app_write_seq);
+        try std.testing.expect(final_alert.takeAlert(error.BadRecord) == null);
+    }
 }
 
 test "TLS record limit: TLS12 client fragmented TX OOM and exhaustion are atomic" {

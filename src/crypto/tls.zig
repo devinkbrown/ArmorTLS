@@ -1,18 +1,85 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! TLS version and cipher-suite policy for Onyx Server.
+//! Armor TLS version, cipher suite and key exchange policy.
 //!
-//! The hardened allow-list below is the single policy table `onyx-server
-//! ciphers` prints. The live TLS engines own everything else: record
-//! protection is `tls_record.zig` (driven by `tls_server.zig`), the TLS 1.3 key
-//! schedule is `hkdf_tls13.zig`, and certificate verification is
-//! `x509_verify.zig`. An earlier generic record/handshake/key-schedule skeleton
-//! that lived here had no production callers and was removed so the
-//! known-answer and property tests (`tls_kat.zig`, `tls_props.zig`) target
-//! shipping code instead.
+//! The `armor ciphers` command prints the suite and group defaults below.
+//! The engines use `tls_record.zig` for record protection, `hkdf_tls13.zig`
+//! for the TLS 1.3 key schedule and `x509_verify.zig` for certificate checks.
 const std = @import("std");
 const hash = @import("hash.zig");
+const supported_groups = @import("../proto/supported_groups.zig");
+
+const SignatureScheme = @import("../proto/tls_signature_scheme.zig").SignatureScheme;
+pub const default_signature_schemes = [_]SignatureScheme{
+    .rsa_pss_rsae_sha256, .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384, .ed25519, .rsa_pkcs1_sha256,
+};
+
+/// Opt-in signature verification only. Keep this separate from the default
+/// ClientHello and from the server's signing capabilities.
+pub const mldsa_schemes = [_]SignatureScheme{ .mldsa65, .mldsa44, .mldsa87 };
+
+/// Implemented TLS 1.3 groups. Daemon defaults deliberately retain the three
+/// established entries (`default_groups`).
+pub const implemented_groups = [_]supported_groups.NamedGroup{
+    .x25519mlkem768,
+    .x25519,
+    .secp256r1,
+    .secp256r1mlkem768,
+    .secp384r1mlkem1024,
+    .mlkem512,
+    .mlkem768,
+    .mlkem1024,
+};
+
+/// Maximum configured/advertised implemented TLS 1.3 groups. Keep storage
+/// sizing tied to the single source of truth above.
+pub const max_groups = implemented_groups.len;
+
+/// Default TLS 1.3 groups, in unchanged preference order for both roles.
+/// TLS 1.2 has its own group policy.
+pub const default_groups = [_]supported_groups.NamedGroup{ .x25519mlkem768, .x25519, .secp256r1 };
+pub const hybrid_only_groups = [_]supported_groups.NamedGroup{.x25519mlkem768};
+
+/// True only for PQ/traditional hybrid key-exchange groups (RFC 10024).
+/// Standalone ML-KEM groups intentionally return false so they cannot satisfy
+/// `require_hybrid_kex = true`.
+pub fn isHybridGroup(group: supported_groups.NamedGroup) bool {
+    return switch (group) {
+        .x25519mlkem768, .secp256r1mlkem768, .secp384r1mlkem1024 => true,
+        else => false,
+    };
+}
+
+/// Validate a bounded list of implemented groups.
+pub fn validateGroups(groups: []const supported_groups.NamedGroup) error{BadGroupConfig}!void {
+    if (groups.len == 0 or groups.len > max_groups) return error.BadGroupConfig;
+    for (groups, 0..) |group, i| {
+        if (std.mem.indexOfScalar(supported_groups.NamedGroup, &implemented_groups, group) == null or
+            std.mem.indexOfScalar(supported_groups.NamedGroup, groups[0..i], group) != null)
+            return error.BadGroupConfig;
+    }
+}
+
+/// Map a group name as an operator writes it (IANA "TLS Supported Groups"
+/// description, case-insensitive, plus the common aliases `P-256` / `P256`).
+/// Null for any name this engine does not implement.
+pub fn groupFromName(name: []const u8) ?supported_groups.NamedGroup {
+    const table = [_]struct { []const u8, supported_groups.NamedGroup }{
+        .{ "x25519mlkem768", .x25519mlkem768 },
+        .{ "secp256r1mlkem768", .secp256r1mlkem768 },
+        .{ "secp384r1mlkem1024", .secp384r1mlkem1024 },
+        .{ "mlkem512", .mlkem512 },
+        .{ "mlkem768", .mlkem768 },
+        .{ "mlkem1024", .mlkem1024 },
+        .{ "x25519", .x25519 },
+        .{ "secp256r1", .secp256r1 },
+        .{ "p-256", .secp256r1 },
+        .{ "p256", .secp256r1 },
+    };
+    for (table) |entry| if (std.ascii.eqlIgnoreCase(name, entry[0])) return entry[1];
+    return null;
+}
 
 /// TLS protocol versions as wire values. TLS 1.0/1.1 are represented only so
 /// policy tests can prove they fail closed.
@@ -240,7 +307,6 @@ fn k6HelloExtensions(record: []const u8) ![]const u8 {
 test "GAP-K6 unfinished TLS interop stays refused and the pinned BoGo lane matches its baseline" {
     const allocator = std.testing.allocator;
     const cert_compression = @import("../proto/cert_compression.zig");
-    const supported_groups = @import("../proto/supported_groups.zig");
     const tls_extension = @import("../proto/tls_extension.zig");
     const tls_keyshare = @import("../proto/tls_keyshare.zig");
     const ech_seal = @import("ech_seal.zig");
@@ -415,6 +481,42 @@ test "policy allows only hardened TLS 1.2 ECDHE AEAD suites" {
     try std.testing.expect(isAllowed(.tls12, .tls_ecdhe_rsa_with_aes_256_gcm_sha384));
     try std.testing.expect(isAllowed(.tls12, .tls_ecdhe_ecdsa_with_chacha20_poly1305_sha256));
     try std.testing.expect(isAllowed(.tls12, .tls_ecdhe_rsa_with_chacha20_poly1305_sha256));
+}
+
+test "TLS 1.3 group policy admits eight implemented groups and distinguishes hybrids" {
+    try std.testing.expectEqual(@as(usize, 8), max_groups);
+    try std.testing.expectEqualSlices(supported_groups.NamedGroup, &.{ .x25519mlkem768, .x25519, .secp256r1 }, &default_groups);
+    try std.testing.expectEqualSlices(supported_groups.NamedGroup, &.{.x25519mlkem768}, &hybrid_only_groups);
+
+    try std.testing.expect(isHybridGroup(.x25519mlkem768));
+    try std.testing.expect(isHybridGroup(.secp256r1mlkem768));
+    try std.testing.expect(isHybridGroup(.secp384r1mlkem1024));
+    try std.testing.expect(!isHybridGroup(.mlkem512));
+    try std.testing.expect(!isHybridGroup(.mlkem768));
+    try std.testing.expect(!isHybridGroup(.mlkem1024));
+    try std.testing.expect(!isHybridGroup(.x25519));
+    try std.testing.expect(!isHybridGroup(.secp256r1));
+
+    const all = [_]supported_groups.NamedGroup{
+        .x25519mlkem768,
+        .x25519,
+        .secp256r1,
+        .secp256r1mlkem768,
+        .secp384r1mlkem1024,
+        .mlkem512,
+        .mlkem768,
+        .mlkem1024,
+    };
+    try validateGroups(&all);
+    try std.testing.expectError(error.BadGroupConfig, validateGroups(&.{}));
+    try std.testing.expectError(error.BadGroupConfig, validateGroups(&.{ .x25519, .x25519 }));
+    try std.testing.expectError(error.BadGroupConfig, validateGroups(&(all ++ [_]supported_groups.NamedGroup{.x25519})));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .secp256r1mlkem768), groupFromName("SecP256r1MLKEM768"));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .secp384r1mlkem1024), groupFromName("SecP384r1MLKEM1024"));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .mlkem512), groupFromName("MLKEM512"));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .mlkem768), groupFromName("MLKEM768"));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .mlkem1024), groupFromName("MLKEM1024"));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .x25519mlkem768), groupFromName("x25519mlkem768"));
 }
 
 test "policy rejects CBC RC4 RSA-kex export NULL and old TLS versions" {

@@ -53,9 +53,18 @@ const suite_fallback_scsv: u16 = 0x5600;
 /// while a hostile multi-KiB declaration is refused up front.
 const max_finished_body_len: usize = 64;
 const max_pre_auth_recv_buf_bytes: usize = 96 * 1024;
-const max_pre_handshake_records: usize = 64;
 const max_client_flight_small_len: usize = 64 * 1024;
 const max_client_flight_cert_len: usize = 256 * 1024;
+
+/// Outbound TLS 1.2 per-key record budget. BCP 195 §4.4 recommends the TLS 1.3
+/// AES-GCM 2^24.5 CL for TLS 1.2 as well; use the conservative 2^24 project
+/// limit. ChaCha uses a conservative 2^32 operational cap, below sequence wrap.
+fn outboundRecordLimit12(suite: tls12.CipherSuite) u64 {
+    return switch (suite.aead()) {
+        .aes_128_gcm, .aes_256_gcm => tls_record.aes_gcm_record_limit,
+        .chacha20_poly1305 => tls_record.chacha_record_limit,
+    };
+}
 
 /// Domain tag stamped into the first 4 bytes of the AEAD-sealed ticket_nonce of
 /// every TLS 1.2 ticket this server issues. Tickets are only ever minted for
@@ -64,6 +73,84 @@ const max_client_flight_cert_len: usize = 256 * 1024;
 /// extended master secret (RFC 7627 §5.3). Tickets sealed by older builds lack
 /// the tag and silently fall back to a full handshake.
 const tls12_ems_ticket_tag = [4]u8{ 'E', 'M', '1', '2' };
+
+/// Maximum ticket lifetime (7 days, matching RFC 8446 §4.6.1 and `tls_server.zig`).
+/// Clamped at both mint and acceptance so an over-long config cannot keep a
+/// ticket (and its master_secret) alive past 7 days.
+const max_ticket_lifetime_seconds: u32 = 604_800;
+
+fn effectiveTicketLifetimeSeconds(configured: u32) u32 {
+    return @min(configured, max_ticket_lifetime_seconds);
+}
+
+/// Bounded, evicting single-use replay cache dedicated to TLS 1.2 RFC 5077
+/// session tickets. Kept strictly separate from the shared TLS 1.3 0-RTT
+/// `tls_resumption.ReplayGuard` so TLS 1.2 resumptions (which carry no 0-RTT
+/// early data) can never exhaust the non-evicting 0-RTT binder ring or DoS
+/// TLS 1.2 resumption itself.
+const Tls12TicketReplayCache = struct {
+    const capacity: usize = 2048;
+
+    const Entry = struct {
+        scope: usize = 0,
+        tag: [ChaCha20Poly1305.tag_length]u8 = @splat(0),
+        expires_at: i64 = 0,
+        occupied: bool = false,
+    };
+
+    mutex: std.atomic.Mutex = .unlocked,
+    entries: [capacity]Entry = @splat(.{}),
+    next: usize = 0,
+
+    fn lockSpin(m: *std.atomic.Mutex) void {
+        while (!m.tryLock()) std.Thread.yield() catch {};
+    }
+
+    fn checkAndRecord(
+        self: *Tls12TicketReplayCache,
+        scope: usize,
+        tag: *const [ChaCha20Poly1305.tag_length]u8,
+        now_s: i64,
+        remaining_ttl_s: u32,
+    ) bool {
+        lockSpin(&self.mutex);
+        defer self.mutex.unlock();
+
+        var free_slot: ?usize = null;
+        var matched = false;
+        for (0..capacity) |step| {
+            const idx = (self.next + step) % capacity;
+            var entry = &self.entries[idx];
+            if (entry.occupied and now_s > entry.expires_at) {
+                std.crypto.secureZero(u8, &entry.tag);
+                entry.* = .{};
+            }
+            if (entry.occupied) {
+                if (entry.scope == scope and
+                    std.crypto.timing_safe.eql([ChaCha20Poly1305.tag_length]u8, entry.tag, tag.*))
+                {
+                    matched = true;
+                }
+            } else if (free_slot == null) {
+                free_slot = idx;
+            }
+        }
+        if (matched) return false;
+        const slot = free_slot orelse self.next;
+        self.entries[slot] = .{
+            .scope = scope,
+            .tag = tag.*,
+            .expires_at = now_s +| @as(i64, remaining_ttl_s),
+            .occupied = true,
+        };
+        if (free_slot == null or slot == self.next) {
+            self.next = (slot + 1) % capacity;
+        }
+        return true;
+    }
+};
+
+var tls12_ticket_replay_cache: Tls12TicketReplayCache = .{};
 
 /// RFC 8446 §4.1.3 downgrade-protection sentinel ("DOWNGRD" + 0x01). A server
 /// that supports TLS 1.3 but negotiates TLS 1.2 MUST stamp the last 8 bytes of
@@ -119,12 +206,10 @@ pub const Config = struct {
     rsa_signing_key: ?rsa_sign.PrivateKey = null,
     /// ALPN protocols in server preference order.
     alpn_protocols: []const []const u8 = &.{},
-    /// RFC 7301 §3.2: refuse (fatal `no_application_protocol`) a client that
-    /// offers ALPN sharing no protocol with a non-empty `alpn_protocols`.
-    /// A client offering no ALPN always proceeds. See the TLS 1.3
-    /// `tls_server.Config.alpn_mismatch_fatal`; defaults to `false` (lenient)
-    /// to preserve the daemon's never-refuse ALPN listener policy.
-    alpn_mismatch_fatal: bool = false,
+    /// RFC 7301 §3.2 requires no_application_protocol when both sides
+    /// enable ALPN but their lists are disjoint. A client omitting ALPN may
+    /// still connect. Set false only for explicit legacy compatibility.
+    alpn_mismatch_fatal: bool = true,
     /// Mutual TLS: when true the server sends a CertificateRequest and, if the
     /// client presents a cert, verifies its CertificateVerify possession proof
     /// and exposes the leaf via `clientCertDer()` (for certfp / SASL EXTERNAL).
@@ -165,7 +250,9 @@ pub const Config = struct {
     /// DER OCSPResponse to staple via CertificateStatus (RFC 6066) when the
     /// client offers status_request. Empty = no staple (byte-identical wire).
     ocsp_staple: []const u8 = &.{},
-    /// Single-use guard against ticket replay. Shared with the TLS 1.3 leg.
+    /// Enables single-use TLS 1.2 ticket replay tracking (scoped to this guard
+    /// identity, backed by the dedicated TLS 1.2 ticket cache so TLS 1.2
+    /// resumptions never consume TLS 1.3 0-RTT `ReplayGuard` slots).
     replay_guard: ?*tls_resumption.ReplayGuard = null,
     /// Wall-clock seconds at handshake time (the crypto layer takes no clock).
     /// Stamps issued tickets and bounds the accepted-ticket lifetime window.
@@ -226,11 +313,11 @@ pub const Server = struct {
     /// ClientHello is reassembled separately because version dispatch already
     /// validated it across records before selecting this TLS 1.2 engine.
     client_hello_reassembly: tls_handshake_reassembly.Reassembly = .{},
+    client_hello_budget: tls_handshake_reassembly.ClientHelloBudget = .{},
     /// Later plaintext client handshake messages (mTLS Certificate, CKE, and
     /// CertificateVerify) may be fragmented across records or coalesced into
     /// one record. Keep one bounded stream until each complete message is ready.
     client_handshake_reassembly: tls_handshake_reassembly.Reassembly = .{},
-    pre_handshake_records_seen: usize = 0,
     transcript: std.ArrayList(u8) = .empty,
 
     key_pair: ecdh_p256.KeyPair,
@@ -261,6 +348,9 @@ pub const Server = struct {
     ems_negotiated: bool = false,
     selected_suite: ?tls12.CipherSuite = null,
     selected_alpn: ?[]u8 = null,
+    /// SHA-256 of the ClientHello SNI host_name, or null if absent. Sealed into
+    /// v5 tickets and verified on resume to prevent cross-vhost ticket reuse.
+    client_sni_digest: ?[32]u8 = null,
     /// RFC 8449 record_size_limit advertised by the client: the max
     /// TLSPlaintext.fragment it will accept. Default 2^14+1 = "no restriction
     /// beyond the protocol max". Outbound application records are fragmented to
@@ -383,6 +473,7 @@ pub const Server = struct {
             .wait_resumed_client_ccs, .wait_resumed_client_finished => {
                 if (self.tx_offloaded) return null;
                 const suite = self.selected_suite orelse return null;
+                tls_record.checkRecordBudget(self.hs_write_seq, 1, outboundRecordLimit12(suite), 0) catch return null;
                 const rec = tls12.sealRecordAlloc(self.allocator, suite, &self.keys.server_write, self.hs_write_seq, .alert, &body) catch return null;
                 self.hs_write_seq += 1;
                 return rec;
@@ -397,6 +488,7 @@ pub const Server = struct {
             .connected => {
                 if (self.tx_offloaded) return null;
                 const suite = self.selected_suite orelse return null;
+                tls_record.checkRecordBudget(self.app_write_seq, 1, outboundRecordLimit12(suite), 0) catch return null;
                 const seq = tls12.reserveAppSeq(self.app_write_seq) catch return null;
                 const record = tls12.sealRecordAlloc(self.allocator, suite, &self.keys.server_write, seq, .alert, &body) catch return null;
                 self.app_write_seq = seq + 1;
@@ -467,13 +559,18 @@ pub const Server = struct {
             if (total > max_pre_auth_recv_buf_bytes) return error.BadHandshake;
         }
         try self.recv_buf.appendSlice(self.allocator, received);
+        var initial_scan: usize = 0;
         while (true) {
             // RFC 5246 Appendix E.1: "TLS servers ... MUST accept any value
             // {03,XX} as the record layer version number for ClientHello."
-            const rec = (if (self.state == .wait_client_hello)
-                try tls12.completeInitialRecord(self.recv_buf.items)
+            const maybe_rec = (if (self.state == .wait_client_hello)
+                try tls12.completeInitialRecord(self.recv_buf.items[initial_scan..])
             else
-                try tls12.completeRecord(self.recv_buf.items)) orelse return .need_more;
+                try tls12.completeRecord(self.recv_buf.items));
+            const rec = maybe_rec orelse {
+                if (self.state == .wait_client_hello) consumePrefix(&self.recv_buf, initial_scan);
+                return .need_more;
+            };
             const encrypted = switch (self.state) {
                 .wait_client_finished, .wait_resumed_client_finished => true,
                 else => false,
@@ -490,11 +587,9 @@ pub const Server = struct {
             }
             switch (self.state) {
                 .wait_client_hello => {
-                    self.pre_handshake_records_seen += 1;
-                    if (self.pre_handshake_records_seen > max_pre_handshake_records) return error.BadHandshake;
                     if (rec.content_type != .handshake) return error.UnexpectedMessage;
-                    try self.client_hello_reassembly.appendCapped(self.allocator, rec.fragment, tls_handshake_reassembly.max_client_hello_len);
-                    consumePrefix(&self.recv_buf, rec.wire_len);
+                    try self.client_hello_budget.appendFragment(self.allocator, &self.client_hello_reassembly, rec.fragment);
+                    initial_scan += rec.wire_len;
                     const message_len = self.client_hello_reassembly.completeLen() orelse continue;
                     // RFC 5246 §7.4: the client must wait for the server flight;
                     // handshake bytes riding behind the ClientHello are
@@ -515,12 +610,14 @@ pub const Server = struct {
                         self.client_hello_reassembly.consume(message_len);
                         self.offered_suites = &.{};
                         self.state = .wait_resumed_client_ccs;
+                        consumePrefix(&self.recv_buf, initial_scan);
                         return .{ .bytes_to_send = reply };
                     }
                     const reply = try self.buildServerFlight();
                     self.client_hello_reassembly.consume(message_len);
                     self.offered_suites = &.{};
                     self.state = if (self.config.request_client_cert) .wait_client_certificate else .wait_client_key_exchange;
+                    consumePrefix(&self.recv_buf, initial_scan);
                     return .{ .bytes_to_send = reply };
                 },
                 .wait_client_certificate, .wait_client_key_exchange, .wait_client_certificate_verify => {
@@ -734,7 +831,7 @@ pub const Server = struct {
             const count: u64 = if (chunk.len == 0) 1 else @intCast(1 + (chunk.len - 1) / limit);
             records = std.math.add(u64, records, count) catch return error.SequenceExhausted;
         }
-        if (records > std.math.maxInt(u64) - self.app_write_seq) return error.SequenceExhausted;
+        try tls_record.checkRecordBudget(self.app_write_seq, records, outboundRecordLimit12(suite), 1);
         var seq = self.app_write_seq;
         const ciphertext = if (chunks.len == 1 and chunks[0].len <= limit) blk: {
             const reserved = try tls12.reserveAppSeq(seq);
@@ -788,6 +885,7 @@ pub const Server = struct {
     pub fn closeNotify(self: *Server) Error![]u8 {
         if (self.state != .connected or self.app_write_active != null or self.close_notify_sent or self.tx_offloaded) return error.BadState;
         const suite = self.selected_suite orelse return error.BadState;
+        try tls_record.checkRecordBudget(self.app_write_seq, 1, outboundRecordLimit12(suite), 0);
         const seq = try tls12.reserveAppSeq(self.app_write_seq);
         const body = [_]u8{ @backingInt(tls_server.AlertLevel.warning), @backingInt(tls_server.AlertDescription.close_notify) };
         const record = try tls12.sealRecordAlloc(self.allocator, suite, &self.keys.server_write, seq, .alert, &body);
@@ -882,6 +980,7 @@ pub const Server = struct {
     pub fn ktlsTxParams(self: *const Server) ?KtlsParams {
         const suite = self.ktlsBase() orelse return null;
         if (tls_record.recordContentLimit12(self.peer_record_size_limit) != tls_record.max_plaintext_len) return null;
+        tls_record.checkRecordBudget(self.app_write_seq, 1, outboundRecordLimit12(suite), 1) catch return null;
         _ = tls12.reserveAppSeq(self.app_write_seq) catch return null;
         return .{
             .cipher = ktlsCipher(suite),
@@ -925,6 +1024,10 @@ pub const Server = struct {
 
     pub fn validateResumeState(st: ResumeState) Error!void {
         const suite = tls12.CipherSuite.fromWire(st.suite) catch return error.UnsupportedCipherSuite;
+        // A connected TLS 1.2 session has already used sequence zero for each
+        // direction's encrypted Finished; an imported zero counter would
+        // reuse that record's nonce and undercount the write-key budget.
+        if (st.app_read_seq == 0 or st.app_write_seq == 0) return error.BadState;
         if (st.peer_record_size_limit_raw < 64 or st.local_receive_policy < 64 or
             st.local_receive_policy > tls_record.record_size_limit_max12 or st.selected_alpn.len > 255) return error.BadState;
         if (!st.record_size_limit_negotiated and st.peer_record_size_limit_raw != tls_record.record_size_limit_max12) return error.BadState;
@@ -937,7 +1040,7 @@ pub const Server = struct {
     }
 
     pub fn exportResume(self: *const Server) Error!ResumeState {
-        if (self.read_failed or self.app_write_active != null or self.state != .connected) return error.BadState;
+        if (self.read_failed or self.app_write_active != null or self.close_notify_sent or self.state != .connected) return error.BadState;
         const suite = self.selected_suite orelse return error.BadState;
         const st: ResumeState = .{
             .suite = @backingInt(suite),
@@ -1050,7 +1153,10 @@ pub const Server = struct {
             if (seen.isSet(typ)) return error.BadHandshake;
             seen.set(typ);
             switch (typ) {
-                0x0000 => tls_server.validateServerNameExtension(body) catch return error.BadHandshake,
+                0x0000 => {
+                    tls_server.validateServerNameExtension(body) catch return error.BadHandshake;
+                    self.client_sni_digest = parseSniDigest(body);
+                },
                 0x000b => {
                     // RFC 8422 §5.1.2: ec_point_formats<1..2^8-1>; a list
                     // without uncompressed(0) MUST abort with illegal_parameter.
@@ -1442,6 +1548,7 @@ pub const Server = struct {
 
     fn buildServerFinishedFlight(self: *Server) Error![]u8 {
         const suite = self.selected_suite orelse return error.BadState;
+        try tls_record.checkRecordBudget(self.hs_write_seq, 1, outboundRecordLimit12(suite), 1);
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
@@ -1508,28 +1615,31 @@ pub const Server = struct {
         // abbreviated path.
         @memcpy(ticket_nonce[0..tls12_ems_ticket_tag.len], &tls12_ems_ticket_tag);
 
-        const sealed = tls_resumption.sealTicket(
+        const lifetime = effectiveTicketLifetimeSeconds(self.config.ticket_lifetime_seconds);
+        const sealed = tls_resumption.sealTicketBound(
             self.allocator,
             key,
             aead_nonce,
             @backingInt(suite),
             &self.master_secret,
             &ticket_nonce,
-            self.config.now_unix_seconds * 1000,
+            self.config.now_unix_seconds *| 1000,
             0, // no 0-RTT in TLS 1.2
             0, // ticket_age_add: unused (no 0-RTT freshness window in TLS 1.2)
-            self.config.ticket_lifetime_seconds,
+            lifetime,
+            self.selected_alpn orelse &.{},
+            self.client_sni_digest,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // sealTicket only rejects oversized inputs, which cannot occur with
-            // the fixed 48-byte master_secret + 8-byte nonce above.
+            // sealTicketBound only rejects oversized inputs, which cannot occur
+            // with the fixed 48-byte master_secret + 8-byte nonce + valid ALPN.
             else => return error.BadState,
         };
         defer self.allocator.free(sealed);
 
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(self.allocator);
-        try appendU32(self.allocator, &body, self.config.ticket_lifetime_seconds);
+        try appendU32(self.allocator, &body, lifetime);
         try appendU16(self.allocator, &body, @intCast(sealed.len));
         try body.appendSlice(self.allocator, sealed);
 
@@ -1578,35 +1688,45 @@ pub const Server = struct {
         {
             return false;
         }
+        // v5 tickets bind negotiated ALPN and SNI digest; refuse cross-ALPN or
+        // cross-SNI resumption so the caller falls back cleanly to a full handshake.
+        if (opened.opened.has_binding) {
+            const cur_alpn = self.selected_alpn orelse &.{};
+            if (!std.mem.eql(u8, cur_alpn, opened.opened.alpn)) return false;
+            const ticket_sni: ?[32]u8 = if (opened.opened.has_sni) opened.opened.sni_digest else null;
+            if (!sniDigestEql(self.client_sni_digest, ticket_sni)) return false;
+        }
 
         // Lifetime enforcement: a ticket's freshness can only be judged
-        // against a real clock. Absent one (now_unix_seconds == 0, the
+        // against a real clock. Absent one (now_unix_seconds <= 0, the
         // no-clock sentinel) we cannot validate a ticket's age at all —
         // refuse resumption fail-closed rather than silently accepting a
         // ticket of unknown/unbounded age. The caller always falls back to a
         // full handshake on a `false` return, so this never fails the
         // connection, only the resumption fast path.
-        if (self.config.now_unix_seconds == 0) return false;
+        if (self.config.now_unix_seconds <= 0) return false;
         const issued_s = @divTrunc(opened.opened.issued_unix_ms, 1000);
         // No issue time, or a ticket that does not carry the lifetime it was
         // minted with, cannot be shown to be inside that window.
         const sealed_lifetime = opened.opened.ticket_lifetime orelse return false;
-        if (issued_s == 0) return false;
+        if (issued_s <= 0) return false;
         if (self.config.now_unix_seconds < issued_s) return false;
-        if (self.config.now_unix_seconds - issued_s > @as(i64, sealed_lifetime)) return false;
+        const effective_lifetime = effectiveTicketLifetimeSeconds(sealed_lifetime);
+        const age_s = self.config.now_unix_seconds - issued_s;
+        if (age_s > @as(i64, effective_lifetime)) return false;
+        const remaining_ttl_s: u32 = @intCast(@as(i64, effective_lifetime) - age_s);
 
         // Replay defence: a ticket presented twice must NOT take the abbreviated
-        // path again. The replay guard caps binders at SHA-384 size (48 bytes),
-        // so we bind on the ticket's 16-byte ChaCha20-Poly1305 AEAD tag (the
-        // trailing bytes of the sealed blob), which uniquely identifies it. A
-        // repeat falls through to a fresh full handshake (new ECDHE, replay-safe)
-        // rather than failing. This mirrors the TLS 1.3 path's intent — a replay
-        // still connects, it just loses the resumption fast path. (TLS 1.2 has no
-        // 0-RTT, so there is no early-data window to refuse separately.)
+        // path again. Track TLS 1.2 ticket tags in the dedicated evicting
+        // `tls12_ticket_replay_cache` scoped by `replay_guard` rather than in
+        // the shared non-evicting TLS 1.3 0-RTT `ReplayGuard`, bounded to the
+        // ticket's remaining lifetime so TLS 1.2 resumptions cannot DoS 0-RTT.
         if (self.config.replay_guard) |g| {
-            const tag = ticket[ticket.len - ChaCha20Poly1305.tag_length ..];
-            const replay_ttl: u32 = @min(sealed_lifetime, 604_800);
-            if (!g.checkAndRecordAt(tag, self.config.now_unix_seconds, replay_ttl)) return false;
+            if (ticket.len < ChaCha20Poly1305.tag_length) return false;
+            const tag = ticket[ticket.len - ChaCha20Poly1305.tag_length ..][0..ChaCha20Poly1305.tag_length];
+            if (!tls12_ticket_replay_cache.checkAndRecord(@intFromPtr(g), tag, self.config.now_unix_seconds, remaining_ttl_s)) {
+                return false;
+            }
         }
 
         self.selected_suite = suite;
@@ -1621,6 +1741,7 @@ pub const Server = struct {
     /// the abbreviated transcript (ClientHello, ServerHello[, NewSessionTicket]).
     fn buildResumedServerFlight(self: *Server) Error![]u8 {
         const suite = self.selected_suite orelse return error.BadState;
+        try tls_record.checkRecordBudget(self.hs_write_seq, 1, outboundRecordLimit12(suite), 1);
 
         var hs: std.ArrayList(u8) = .empty;
         defer hs.deinit(self.allocator);
@@ -1699,6 +1820,21 @@ pub const Server = struct {
         return owned;
     }
 };
+
+fn parseSniDigest(body: []const u8) ?[32]u8 {
+    if (body.len < 5 or body[2] != 0) return null;
+    const name_len: usize = std.mem.readInt(u16, body[3..5], .big);
+    if (name_len == 0 or 5 + name_len != body.len) return null;
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(body[5 .. 5 + name_len], &out, .{});
+    return out;
+}
+
+fn sniDigestEql(a: ?[32]u8, b: ?[32]u8) bool {
+    const da = a orelse return b == null;
+    const db = b orelse return false;
+    return std.mem.eql(u8, &da, &db);
+}
 
 /// Whether the ClientHello extensions block carries extension `typ`. Walks
 /// only the (type, length) framing; a malformed block is a decode error.
@@ -4278,6 +4414,151 @@ test "TLS record limit: TLS12 accepts future peer advertisement with protocol-ca
     try std.testing.expectEqual(@as(usize, 2), count);
 }
 
+test "TLS 1.2 server outbound budget preflights batches, Finished, offload and final control" {
+    const a = std.testing.allocator;
+    const fixture = try makeFixture(a);
+    defer fixture.deinit(a);
+    const chain = [_][]const u8{fixture.cert};
+    const suites = [_]tls12.CipherSuite{
+        .tls_ecdhe_ecdsa_with_aes_128_gcm_sha256,
+        .tls_ecdhe_ecdsa_with_aes_256_gcm_sha384,
+        .tls_ecdhe_ecdsa_with_chacha20_poly1305_sha256,
+    };
+    const payload: [65]u8 = @splat(0x71);
+
+    for (suites) |suite| {
+        const budget = outboundRecordLimit12(suite);
+
+        var server = try Server.init(a, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
+        defer server.deinit();
+        server.state = .connected;
+        server.selected_suite = suite;
+        server.peer_record_size_limit = 64;
+        server.app_write_seq = budget - 3;
+        var prepared = try server.prepareAppWrite(&.{&payload});
+        defer prepared.deinit();
+        try std.testing.expectEqual(budget - 3, server.app_write_seq);
+        var off: usize = 0;
+        var record_count: u64 = 0;
+        while (off < prepared.bytes().len) {
+            const wire = prepared.bytes();
+            const record_len = 5 + @as(usize, std.mem.readInt(u16, wire[off..][3..5], .big));
+            const opened = try tls12.openRecordAlloc(
+                a,
+                suite,
+                &server.keys.server_write,
+                budget - 3 + record_count,
+                wire[off..][0..record_len],
+            );
+            defer a.free(opened.plaintext);
+            try std.testing.expectEqual(tls12.ContentType.application_data, opened.content_type);
+            record_count += 1;
+            off += record_len;
+        }
+        try std.testing.expectEqual(@as(u64, 2), record_count);
+        prepared.commit();
+        const committed = prepared.takeBytes();
+        defer a.free(committed);
+        try std.testing.expectEqual(budget - 1, server.app_write_seq);
+        const close = try server.closeNotify();
+        defer a.free(close);
+        const opened_close = try tls12.openRecordAlloc(a, suite, &server.keys.server_write, budget - 1, close);
+        defer a.free(opened_close.plaintext);
+        try std.testing.expectEqual(tls12.ContentType.alert, opened_close.content_type);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, opened_close.plaintext);
+        try std.testing.expectEqual(budget, server.app_write_seq);
+
+        var atomic = try Server.init(a, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
+        defer atomic.deinit();
+        atomic.state = .connected;
+        atomic.selected_suite = suite;
+        atomic.peer_record_size_limit = 64;
+        atomic.app_write_seq = budget - 2;
+        try std.testing.expectError(error.SequenceExhausted, atomic.prepareAppWrite(&.{&payload}));
+        try std.testing.expectEqual(budget - 2, atomic.app_write_seq);
+        try std.testing.expect(atomic.app_write_active == null);
+        const one = try atomic.encrypt("one record remains");
+        defer a.free(one);
+        try std.testing.expectEqual(budget - 1, atomic.app_write_seq);
+        const final_close = try atomic.closeNotify();
+        defer a.free(final_close);
+        try std.testing.expectEqual(budget, atomic.app_write_seq);
+
+        var finished = try Server.init(a, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
+        defer finished.deinit();
+        finished.state = .wait_client_finished;
+        finished.selected_suite = suite;
+        finished.hs_write_seq = budget - 2;
+        const flight = try finished.buildServerFinishedFlight();
+        defer a.free(flight);
+        try std.testing.expectEqual(budget - 1, finished.hs_write_seq);
+        finished.state = .connected;
+        finished.app_write_seq = finished.hs_write_seq;
+        finished.app_read_seq = 1;
+        finished.peer_record_size_limit = 64;
+        try std.testing.expect(finished.ktlsTxParams() == null); // peer record limit is below the offload threshold
+        finished.peer_record_size_limit = tls_record.max_plaintext_len;
+        finished.app_write_seq = budget - 2;
+        try std.testing.expect(finished.ktlsTxParams() != null); // one data record plus close still fit
+        finished.app_write_seq = budget - 1;
+        try std.testing.expect(finished.ktlsTxParams() == null); // only the reserved close record remains
+        var resume_state = try finished.exportResume();
+        resume_state.app_write_seq = 0;
+        try std.testing.expectError(error.BadState, Server.validateResumeState(resume_state));
+        resume_state.app_write_seq = budget - 1;
+        resume_state.app_read_seq = 0;
+        try std.testing.expectError(error.BadState, Server.validateResumeState(resume_state));
+        resume_state.app_read_seq = 1;
+        // Resume snapshots may carry exhausted sequence counters as canonical
+        // terminal states. Every outbound seal/offload boundary still refuses
+        // them before touching the counter or risking wrap.
+        finished.app_write_seq = std.math.maxInt(u64);
+        const terminal_state = try finished.exportResume();
+        try Server.validateResumeState(terminal_state);
+        var terminal = try Server.resumeConnected(a, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key }, terminal_state);
+        defer terminal.deinit();
+        const terminal_seq = terminal.app_write_seq;
+        try std.testing.expectError(error.SequenceExhausted, terminal.encrypt("too late"));
+        try std.testing.expectError(error.SequenceExhausted, terminal.closeNotify());
+        try std.testing.expect(terminal.takeAlert(error.BadHandshake) == null);
+        try std.testing.expect(terminal.ktlsTxParams() == null);
+        try std.testing.expectEqual(terminal_seq, terminal.app_write_seq);
+        finished.app_write_seq = budget - 1;
+        const after_finished_close = try finished.closeNotify();
+        defer a.free(after_finished_close);
+        try std.testing.expectEqual(budget, finished.app_write_seq);
+
+        var finished_refused = try Server.init(a, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
+        defer finished_refused.deinit();
+        finished_refused.state = .wait_client_finished;
+        finished_refused.selected_suite = suite;
+        finished_refused.hs_write_seq = budget - 1;
+        try std.testing.expectError(error.SequenceExhausted, finished_refused.buildServerFinishedFlight());
+        try std.testing.expectEqual(budget - 1, finished_refused.hs_write_seq);
+        try std.testing.expectEqual(@as(usize, 0), finished_refused.transcript.items.len);
+
+        var exhausted = try Server.init(a, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
+        defer exhausted.deinit();
+        exhausted.state = .connected;
+        exhausted.selected_suite = suite;
+        exhausted.app_write_seq = budget;
+        try std.testing.expectError(error.SequenceExhausted, exhausted.encrypt("too late"));
+        try std.testing.expectError(error.SequenceExhausted, exhausted.closeNotify());
+        try std.testing.expect(exhausted.takeAlert(error.BadHandshake) == null);
+        try std.testing.expectEqual(budget, exhausted.app_write_seq);
+
+        var final_alert = try Server.init(a, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
+        defer final_alert.deinit();
+        final_alert.state = .connected;
+        final_alert.selected_suite = suite;
+        final_alert.app_write_seq = budget - 1;
+        const alert = final_alert.takeAlert(error.BadHandshake) orelse return error.TestUnexpectedResult;
+        defer a.free(alert);
+        try std.testing.expectEqual(budget, final_alert.app_write_seq);
+        try std.testing.expect(final_alert.takeAlert(error.BadHandshake) == null);
+    }
+}
+
 test "TLS record limit: output custody TLS12 server Finished OOM preserves pre-CCS epoch" {
     const a = std.testing.allocator;
     const fixture = try makeFixture(a);
@@ -5033,23 +5314,22 @@ test "tls12 conformance (RFC 5246 §7.2.1): closeNotify seals one close_notify a
     try std.testing.expectError(error.BadState, server.encrypt("after close"));
 }
 
-test "tls12 conformance: ALPN mismatch is lenient by default so the daemon IRC listener never refuses" {
+test "tls12 conformance: ALPN mismatch sends fatal no_application_protocol by default" {
     const allocator = std.testing.allocator;
     const fixture = try makeFixture(allocator);
     defer fixture.deinit(allocator);
     const chain = [_][]const u8{fixture.cert};
     const cfg: Config = .{ .cert_chain = &chain };
-    try std.testing.expect(!cfg.alpn_mismatch_fatal);
+    try std.testing.expect(cfg.alpn_mismatch_fatal);
     var server = try Server.init(allocator, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key, .alpn_protocols = &.{"irc"} });
     defer server.deinit();
     const alpn_h2 = synth_ok_exts ++ [_]u8{ 0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '2' };
     const ch = try conformanceHello12(allocator, 0x0303, 0x0301, &conformance_ecdsa_suites, &.{0}, &alpn_h2);
     defer allocator.free(ch);
-    const flight = switch (try server.feed(ch)) {
-        .bytes_to_send => |b| b,
-        .need_more => return error.TestUnexpectedResult,
-    };
-    allocator.free(flight);
+    try std.testing.expectError(error.NoApplicationProtocol, server.feed(ch));
+    const alert = server.takeAlert(error.NoApplicationProtocol) orelse return error.TestUnexpectedResult;
+    defer allocator.free(alert);
+    try std.testing.expectEqualSlices(u8, &.{ 21, 3, 3, 0, 2, 2, 120 }, alert);
 }
 
 test "tls12 conformance: after markTxOffloaded no userspace seal reuses a kernel-owned nonce" {
@@ -5070,25 +5350,322 @@ test "tls12 conformance: after markTxOffloaded no userspace seal reuses a kernel
     try std.testing.expectEqual(seq, server.app_write_seq);
 }
 
-test "tls12 security: pre-auth ClientHello rejects 1-byte-record amplification and >64 KiB bodies" {
+test "tls12 ClientHello accepts one-byte records and rejects bodies over 64 KiB" {
     const allocator = std.testing.allocator;
     const fixture = try makeFixture(allocator);
     defer fixture.deinit(allocator);
     const chain = [_][]const u8{fixture.cert};
+    const anchors = [_][]const u8{fixture.cert};
+    var client = try tls12_client.Client.init(allocator, .{
+        .server_name = "localhost",
+        .trust_anchors = &anchors,
+        .now_unix_seconds = 1_735_689_600,
+    });
+    defer client.deinit();
+    const client_hello = try client.start();
+    defer allocator.free(client_hello);
+    const initial = (try tls12.completeInitialRecord(client_hello)) orelse return error.BadHandshake;
+    try std.testing.expectEqual(tls12.ContentType.handshake, initial.content_type);
+
+    var one_byte_wire: std.ArrayList(u8) = .empty;
+    defer one_byte_wire.deinit(allocator);
+    for (initial.fragment) |byte| {
+        try one_byte_wire.appendSlice(allocator, &.{ 0x16, 0x03, 0x01, 0x00, 0x01, byte });
+    }
     var s1 = try Server.init(allocator, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
     defer s1.deinit();
-    const hdr = [_]u8{ 0x01, 0x00, 0x02, 0x00 };
-    var count: usize = 0;
-    while (count < max_pre_handshake_records) : (count += 1) {
-        const b: u8 = if (count < 4) hdr[count] else 0;
-        const one_byte_rec = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x01, b };
-        _ = try s1.feed(&one_byte_rec);
-    }
-    const overflow_rec = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x01, 0x00 };
-    try std.testing.expectError(error.BadHandshake, s1.feed(&overflow_rec));
+    const first_flight = switch (try s1.feed(one_byte_wire.items)) {
+        .bytes_to_send => |bytes| bytes,
+        .need_more => return error.BadHandshake,
+    };
+    defer allocator.free(first_flight);
 
     var s2 = try Server.init(allocator, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
     defer s2.deinit();
     const big_header = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x01, 0x00, 0x00 };
     try std.testing.expectError(error.BadHandshake, s2.feed(&big_header));
+}
+
+test "tls12 security: ticket binds ALPN and SNI and falls back to full handshake on mismatch" {
+    const allocator = std.testing.allocator;
+    const key = ecdsa_p256.KeyPair.generate(std.testing.io);
+    var cert_buf: [2048]u8 = undefined;
+    const cert = try x509_selfsign.buildSelfSignedEcdsaP256(&cert_buf, .{
+        .common_name = "a.test",
+        .not_before = 1_704_067_200,
+        .not_after = 1_893_456_000,
+        .serial = &.{ 5, 6, 7, 8 },
+        .key_pair = key,
+        .dns_names = &.{ "a.test", "b.test" },
+        .is_ca = true,
+    });
+    const chain = [_][]const u8{cert};
+    const anchors = [_][]const u8{cert};
+    var guard = tls_resumption.ReplayGuard{};
+
+    // Mint a ticket bound to ALPN "a" and SNI "a.test".
+    const stored = blk: {
+        var server = try Server.init(allocator, .{
+            .cert_chain = &chain,
+            .ecdsa_p256_signing_key = key,
+            .alpn_protocols = &.{ "a", "b" },
+            .enable_session_tickets = true,
+            .ticket_key = test_ticket_key,
+            .replay_guard = &guard,
+            .now_unix_seconds = 1_700_000_000,
+        });
+        defer server.deinit();
+        var client = try tls12_client.Client.init(allocator, .{
+            .server_name = "a.test",
+            .trust_anchors = &anchors,
+            .alpn_protocols = &.{"a"},
+            .now_unix_seconds = 1_735_689_600,
+        });
+        defer client.deinit();
+        try client.requestSessionTicket();
+        try driveFullHandshake(allocator, &server, &client);
+        try std.testing.expectEqualSlices(u8, "a", server.selectedAlpn().?);
+        break :blk client.takeSessionTicket() orelse return error.TestUnexpectedResult;
+    };
+    defer allocator.free(stored);
+
+    // (a) Attempting resumption with a different ALPN ("b") falls back to a full
+    // handshake without consuming the ticket's replay slot.
+    {
+        var server = try Server.init(allocator, .{
+            .cert_chain = &chain,
+            .ecdsa_p256_signing_key = key,
+            .alpn_protocols = &.{ "a", "b" },
+            .enable_session_tickets = true,
+            .ticket_key = test_ticket_key,
+            .replay_guard = &guard,
+            .now_unix_seconds = 1_700_000_001,
+        });
+        defer server.deinit();
+        var client = try tls12_client.Client.init(allocator, .{
+            .server_name = "a.test",
+            .trust_anchors = &anchors,
+            .alpn_protocols = &.{"b"},
+            .now_unix_seconds = 1_735_689_600,
+        });
+        defer client.deinit();
+        try client.setSessionTicket(stored);
+
+        const ch = try client.start();
+        defer allocator.free(ch);
+        const sf = switch (try server.feed(ch)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(sf);
+        try std.testing.expect(!server.resuming);
+        try std.testing.expect(serverHelloFlightHasCertificate(sf));
+        const cf = switch (try client.feed(sf)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(cf);
+        const sfin = switch (try server.feed(cf)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(sfin);
+        _ = try client.feed(sfin);
+        try std.testing.expect(server.handshakeDone() and client.handshakeDone());
+        try std.testing.expectEqualSlices(u8, "b", server.selectedAlpn().?);
+    }
+
+    // (b) Attempting resumption with matching ALPN "a" but different SNI ("b.test")
+    // also falls back to a full handshake.
+    {
+        var server = try Server.init(allocator, .{
+            .cert_chain = &chain,
+            .ecdsa_p256_signing_key = key,
+            .alpn_protocols = &.{ "a", "b" },
+            .enable_session_tickets = true,
+            .ticket_key = test_ticket_key,
+            .replay_guard = &guard,
+            .now_unix_seconds = 1_700_000_002,
+        });
+        defer server.deinit();
+        var client = try tls12_client.Client.init(allocator, .{
+            .server_name = "b.test",
+            .trust_anchors = &anchors,
+            .alpn_protocols = &.{"a"},
+            .now_unix_seconds = 1_735_689_600,
+        });
+        defer client.deinit();
+        try client.setSessionTicket(stored);
+
+        const ch = try client.start();
+        defer allocator.free(ch);
+        const sf = switch (try server.feed(ch)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(sf);
+        try std.testing.expect(!server.resuming);
+        try std.testing.expect(serverHelloFlightHasCertificate(sf));
+    }
+
+    // (c) Presenting the same ticket with matching ALPN "a" and SNI "a.test"
+    // succeeds on the abbreviated path (mismatches did not burn its replay slot).
+    {
+        var server = try Server.init(allocator, .{
+            .cert_chain = &chain,
+            .ecdsa_p256_signing_key = key,
+            .alpn_protocols = &.{ "a", "b" },
+            .enable_session_tickets = true,
+            .ticket_key = test_ticket_key,
+            .replay_guard = &guard,
+            .now_unix_seconds = 1_700_000_003,
+        });
+        defer server.deinit();
+        var client = try tls12_client.Client.init(allocator, .{
+            .server_name = "a.test",
+            .trust_anchors = &anchors,
+            .alpn_protocols = &.{"a"},
+            .now_unix_seconds = 1_735_689_600,
+        });
+        defer client.deinit();
+        try client.setSessionTicket(stored);
+
+        const ch = try client.start();
+        defer allocator.free(ch);
+        const sf = switch (try server.feed(ch)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(sf);
+        try std.testing.expect(server.resuming);
+        try std.testing.expect(!serverHelloFlightHasCertificate(sf));
+        const cf = switch (try client.feed(sf)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(cf);
+        switch (try server.feed(cf)) {
+            .bytes_to_send => |b| allocator.free(b),
+            .need_more => {},
+        }
+        try std.testing.expect(server.handshakeDone() and client.handshakeDone());
+        try std.testing.expectEqualSlices(u8, "a", server.selectedAlpn().?);
+    }
+}
+
+test "tls12 security: minted ticket lifetime clamps to 604800s and replay TTL uses remaining lifetime" {
+    const allocator = std.testing.allocator;
+    const fixture = try makeFixture(allocator);
+    defer fixture.deinit(allocator);
+    const chain = [_][]const u8{fixture.cert};
+    const anchors = [_][]const u8{fixture.cert};
+
+    // Configure an over-long lifetime (> 7 days) and verify both wire hint and
+    // sealed ticket clamp to max_ticket_lifetime_seconds (604,800s).
+    var server = try Server.init(allocator, .{
+        .cert_chain = &chain,
+        .ecdsa_p256_signing_key = fixture.key,
+        .enable_session_tickets = true,
+        .ticket_key = test_ticket_key,
+        .now_unix_seconds = 1_700_000_000,
+        .ticket_lifetime_seconds = 1_000_000,
+    });
+    defer server.deinit();
+    var client = try tls12_client.Client.init(allocator, .{
+        .server_name = "localhost",
+        .trust_anchors = &anchors,
+        .now_unix_seconds = 1_735_689_600,
+    });
+    defer client.deinit();
+    try client.requestSessionTicket();
+    try driveFullHandshake(allocator, &server, &client);
+
+    const stored = client.takeSessionTicket() orelse return error.TestUnexpectedResult;
+    defer allocator.free(stored);
+    const decoded = try tls_resumption.decodeStoredSession(stored);
+    try std.testing.expectEqual(max_ticket_lifetime_seconds, decoded.ticket_lifetime);
+
+    const opened = try tls_resumption.openTicket(allocator, test_ticket_key, decoded.ticket);
+    defer {
+        std.crypto.secureZero(u8, opened.plain);
+        allocator.free(opened.plain);
+    }
+    try std.testing.expectEqual(@as(?u32, max_ticket_lifetime_seconds), opened.opened.ticket_lifetime);
+
+    // Remaining-lifetime TTL check on the TLS 1.2 replay cache: a ticket with
+    // 10s remaining expires after 10s (not after its full original lifetime).
+    var cache = Tls12TicketReplayCache{};
+    const tag: [ChaCha20Poly1305.tag_length]u8 = @splat(0x42);
+    try std.testing.expect(cache.checkAndRecord(1, &tag, 1_700_000_090, 10));
+    try std.testing.expect(!cache.checkAndRecord(1, &tag, 1_700_000_100, 0));
+    // At t = 1_700_000_101 (> 1_700_000_090 + 10), the cache entry has expired.
+    try std.testing.expect(cache.checkAndRecord(1, &tag, 1_700_000_101, 10));
+}
+
+test "tls12 security: 2048 TLS 1.2 resumptions do not exhaust shared TLS 1.3 0-RTT ReplayGuard" {
+    const allocator = std.testing.allocator;
+    const fixture = try makeFixture(allocator);
+    defer fixture.deinit(allocator);
+    const chain = [_][]const u8{fixture.cert};
+    var shared_guard = tls_resumption.ReplayGuard{};
+
+    const base_now: i64 = 1_700_000_000;
+    const offered = [_]u8{
+        @intCast(@backingInt(tls12.CipherSuite.tls_ecdhe_ecdsa_with_aes_128_gcm_sha256) >> 8),
+        @intCast(@backingInt(tls12.CipherSuite.tls_ecdhe_ecdsa_with_aes_128_gcm_sha256) & 0xff),
+    };
+
+    var server = try Server.init(allocator, .{
+        .cert_chain = &chain,
+        .ecdsa_p256_signing_key = fixture.key,
+        .alpn_protocols = &.{"irc"},
+        .enable_session_tickets = true,
+        .ticket_key = test_ticket_key,
+        .replay_guard = &shared_guard,
+        .now_unix_seconds = base_now,
+        .ticket_lifetime_seconds = 7200,
+    });
+    defer server.deinit();
+    server.selected_suite = .tls_ecdhe_ecdsa_with_aes_128_gcm_sha256;
+    server.selected_alpn = try allocator.dupe(u8, "irc");
+    server.client_offered_ems = true;
+    server.ems_negotiated = true;
+    server.offered_suites = &offered;
+    @memset(&server.master_secret, 0x33);
+
+    var last_ticket: ?[]u8 = null;
+    defer if (last_ticket) |t| allocator.free(t);
+
+    // Run 2048 distinct TLS 1.2 ticket mint+resume cycles sharing `&shared_guard`.
+    for (0..tls_resumption.ReplayGuard.capacity) |i| {
+        server.config.now_unix_seconds = base_now;
+        const nst = try server.buildNewSessionTicket();
+        defer allocator.free(nst);
+        // NST framing: handshake_hdr(4) + lifetime(4) + ticket_len(2) + sealed_ticket.
+        const ticket_len = std.mem.readInt(u16, nst[8..10], .big);
+        const ticket_bytes = nst[10 .. 10 + ticket_len];
+
+        if (server.presented_ticket) |old| allocator.free(old);
+        server.presented_ticket = try allocator.dupe(u8, ticket_bytes);
+        server.config.now_unix_seconds = base_now + 1;
+        try std.testing.expect(server.tryResume());
+
+        if (i + 1 == tls_resumption.ReplayGuard.capacity) {
+            last_ticket = try allocator.dupe(u8, ticket_bytes);
+        }
+    }
+
+    // Replaying the most recent TLS 1.2 ticket is still refused by the TLS 1.2 cache.
+    if (server.presented_ticket) |old| allocator.free(old);
+    server.presented_ticket = try allocator.dupe(u8, last_ticket.?);
+    server.config.now_unix_seconds = base_now + 2;
+    try std.testing.expect(!server.tryResume());
+
+    // The shared TLS 1.3 0-RTT ReplayGuard must remain completely unexhausted:
+    // every single one of its 2048 slots is still available for 0-RTT binders.
+    for (0..tls_resumption.ReplayGuard.capacity) |i| {
+        var binder: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, binder[0..8], @intCast(i + 1), .big);
+        try std.testing.expect(shared_guard.checkAndRecordAt(&binder, base_now + 2, 60));
+    }
 }
