@@ -10,7 +10,7 @@ reuse by clients and tools.
 - **Post-quantum key exchange:** hybrid `X25519MLKEM768` (`0x11ec`), `SecP256r1MLKEM768` (`0x11eb`), `SecP384r1MLKEM1024` (`0x11ed`, constant-time P-384), and standalone `MLKEM512`/`768`/`1024` (`0x0200..0x0202`). `default_groups` remains `["X25519MLKEM768", "x25519", "secp256r1"]`, and standalone ML-KEM does not satisfy `tls.isHybridGroup`.
 - **Post-quantum signatures:** ML-DSA-44/65/87 verification (`ml_dsa.zig`, `tls_mldsa.zig`), RFC 9881 §6 54-byte seed-only ML-DSA TLS 1.3 server signing with dual PQ/classical credential isolation (`tls_mldsa_sign.zig`; `ml_dsa.zig` remains verification-only), and opt-in RFC 10073 composite ML-DSA (`composite_mldsa.zig`, 6 profiles `0x090a..0x090f`, hedged live signing, strict SPKI binding).
 - **PQ HPKE & ECH:** `X-Wing` (`0x647a`), `ML-KEM-768` (`0x0041`), and `X25519` (`0x0020`) with `HKDF-SHA256` (`0x0001`) or one-stage `SHAKE256` (`0x0011`), plus SVCB/DoT ECH discovery (`tls_ech_provision.zig`, `tls_ech_svcb.zig`, `tls_ech_resolver.zig`).
-- **X.509, revocation & CT v2:** X.509 path validation with path-entry/anchor reporting, OCSP, CRL, SCT/CT v2 (`sct_v2.zig`, `ct_log_list.zig`, `ct_list_jws.zig`, `ct_log_store.zig`), RFC 8879 certificate compression, RFC 9345 delegated credentials, strict ALPN, session tickets, and SCRAM client helpers.
+- **X.509, revocation & CT v2:** X.509 path validation with path-entry/anchor reporting, mTLS P-384 & multi-cert client chains, pure-Zig X.509 v3 certificate builder (`proto/x509_cert.zig` for P-256, Ed25519, ML-DSA-44/65/87), OCSP, CRL, SCT/CT v2 (`sct_v2.zig`, `ct_log_list.zig`, `ct_list_jws.zig`, `ct_log_store.zig`), RFC 8879 certificate compression, RFC 9345 delegated credentials, strict ALPN, session tickets, and SCRAM client helpers.
 - License: **AGPL-3.0-or-later** (same as Onyx Server).
 
 This package is the **Armor** stack under a stable name for out-of-tree
@@ -45,7 +45,7 @@ src/
     kernel_linux.zig / client_socket_policy.zig  imported by tls_certs.zig
 ```
 
-Synced from Onyx Server **0.13.0+8e945617ce8a** (`385dba39` on `github/main`).
+Synced from Onyx Server **0.13.0+60485484** (`60485484` on `github/main`).
 Relative imports match Onyx Server (`crypto` ↔ `proto` ↔ `substrate`), so
 upstream merges stay mechanical.
 
@@ -109,7 +109,7 @@ const tls_client = armor.tls_client;
 | `armor_tls.ecdh_p384` / `xwing` | Constant-time P-384 ECDH and X-Wing hybrid KEM |
 | `armor_tls.sasl_scram_client` | SCRAM-SHA-256 messages |
 | `armor_tls.platform` | `realtimeMillis`, OS entropy |
-| `armor_tls.proto.*` | `pem`, `sni`, `tls_alpn`, `tls_alert`, `ed25519_pkcs8`, `ec_pkcs`, `rsa_pkcs`, `supported_groups`, `tls_keyshare`, `tls_signature_scheme`, `cert_sig_scheme`, `ech_config`, `ct_v2`, `svcb_rdata` |
+| `armor_tls.proto.*` | `pem`, `sni`, `tls_alpn`, `tls_alert`, `ed25519_pkcs8`, `ec_pkcs`, `rsa_pkcs`, `supported_groups`, `tls_keyshare`, `tls_signature_scheme`, `cert_sig_scheme`, `ech_config`, `ct_v2`, `svcb_rdata`, `x509_cert` |
 | `armor_tls.crypto.*` | Full module table |
 
 ### Minimal IRC/HTTPS client sketch

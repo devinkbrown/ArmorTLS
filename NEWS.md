@@ -3,6 +3,32 @@
 Release notes for the standalone pure-Zig ArmorTLS package synced from
 [Onyx Server](https://github.com/devinkbrown/onyx-server). Newest first.
 
+## v0.3.0 (2026-12-29) — Sync from Onyx Server 0.13.0+60485484
+
+- **Kernel TLS (kTLS) offload removed (security):** Removed all Linux/FreeBSD
+  kTLS record offload paths from `tls12.zig`, `tls12_server.zig`, and
+  `tls_server.zig` (mitigating CVE-2026-145930 and CVE-2026-143188). All record
+  encryption and decryption runs in-process in Armor.
+- **Zero-alloc steady-state TLS 1.3 & TLS 1.2 record path:** Synced steady-state
+  zero-allocation record seal/open paths across `tls_server.zig`, `tls12.zig`,
+  and `tls12_server.zig`.
+- **Constant-time composite ECDSA, secret zeroization, and ML-DSA hardening:**
+  Synced constant-time composite ECDSA P-256/P-384 signing in
+  `composite_mldsa.zig`, fail-closed SPKI checks and secret zeroization in
+  `x509.zig`, `tls_client.zig`, and `tls_server.zig`, and ML-DSA abort control.
+- **mTLS P-384 & multi-cert client chains:** Synced P-384 and multi-certificate
+  client chain verification in `tls_server.zig`, `tls12_server.zig`, and
+  `x509.zig`.
+- **RFC 9881 ML-DSA SPKI/CSR & pure-Zig X.509 v3 certificate builder:** Synced
+  ML-DSA-44/65/87 SPKI encoding and CSR signing helpers in
+  `src/crypto/tls_mldsa_sign.zig`, and added `src/proto/x509_cert.zig`
+  (re-exported as `armor_tls.proto.x509_cert`) for building self-signed and CA
+  X.509 v3 certificates with ECDSA P-256, Ed25519, or ML-DSA-44/65/87.
+- **Verification:** Zig `0.17.0` — `zig fmt --check src/`, `zig build check`,
+  `zig build`, Debug `zig build test` (`1,502/1,509` passed, `7` skipped, `0`
+  failed), and ReleaseSafe `zig build test -Doptimize=safe` (`1,502/1,509`
+  passed, `7` skipped, `0` failed).
+
 ## v0.2.0 (2026-12-21) — Sync from Onyx Server 0.13.0+8e945617ce8a (`385dba39`)
 
 - **Post-quantum hybrid & standalone key exchange:** Added constant-time P-384

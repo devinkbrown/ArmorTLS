@@ -48,6 +48,7 @@ pub const proto = struct {
     pub const ech_config = @import("proto/ech_config.zig");
     pub const ct_v2 = @import("proto/ct_v2.zig");
     pub const svcb_rdata = @import("proto/svcb_rdata.zig");
+    pub const x509_cert = @import("proto/x509_cert.zig");
 };
 
 test {
@@ -57,4 +58,5 @@ test {
     _ = tls12_client;
     _ = proto.ct_v2;
     _ = proto.svcb_rdata;
+    _ = proto.x509_cert;
 }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 .{
     .name = .armor_tls,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .fingerprint = 0x1367eff4823a1921,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
