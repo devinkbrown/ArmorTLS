@@ -4,7 +4,7 @@
 extracted from [Onyx Server](https://github.com/devinkbrown/onyx-server) for
 reuse by clients and tools.
 
-- **No C interop** for crypto/TLS
+- **No C interop** for crypto/TLS; **in-process record crypto only** (Linux/FreeBSD kTLS offload removed for CVE-2026-145930 / CVE-2026-143188) with zero-alloc steady-state TLS 1.3 and TLS 1.2 record seal/open paths
 - **TLS 1.3** client/server state machines (`tls_client`, `tls_server`)
 - **Hardened TLS 1.2** AEAD/ECDHE-only client/server (`tls12_client`, `tls12_server`), strictly classical-only with Extended Master Secret (RFC 7627) required by default
 - **Post-quantum key exchange:** hybrid `X25519MLKEM768` (`0x11ec`), `SecP256r1MLKEM768` (`0x11eb`), `SecP384r1MLKEM1024` (`0x11ed`, constant-time P-384), and standalone `MLKEM512`/`768`/`1024` (`0x0200..0x0202`). `default_groups` remains `["X25519MLKEM768", "x25519", "secp256r1"]`, and standalone ML-KEM does not satisfy `tls.isHybridGroup`.
@@ -35,7 +35,7 @@ src/
                      ech_seal, tls_ech_*, sct_v2, ct_*, Wycheproof & ACVP KATs)
   proto/             TLS wire codecs (SNI, extensions, PEM, key_share,
                      supported_groups, cert_sig_scheme, ech_config, ct_v2,
-                     svcb_rdata, ...)
+                     svcb_rdata, x509_cert, ...)
     dns/             name_codec.zig, ech_answer.zig
   substrate/
     platform.zig     OS entropy / clocks (Linux, Windows, libc targets)
